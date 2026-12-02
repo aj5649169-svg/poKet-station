@@ -1,0 +1,158 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.90.0"
+  LLAMA_PIN: "6122b566b0a93aac37d1c25f107333c39dd96b8a"
+
+jobs:
+  rust:
+    name: Rust format, lint and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+            --component rustfmt,clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --workspace --locked
+
+      - name: Release build
+        run: cargo build --release --locked --workspace
+
+  backend:
+    name: Real host distributed inference
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-backend-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-backend-cargo-${{ env.RUST_TOOLCHAIN }}-
+
+      - uses: actions/cache@v4
+        with:
+          path: vendor/llama.cpp
+          key: llama-${{ env.LLAMA_PIN }}
+
+      - name: Install build and fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+          python3 -m pip install --quiet --target .tools/pylibs numpy pyyaml
+
+      - name: Build pinned llama.cpp backend
+        run: ./scripts/build-backend.sh
+
+      - name: Build controller
+        run: cargo build --release --locked -p pocketstation-cli
+
+      - name: Generate deterministic fixture
+        run: ./scripts/gen-fixture.sh
+
+      - name: Run real two/three-worker inference test
+        run: ./scripts/test-distributed.sh
+
+      - name: Show evidence
+        if: always()
+        run: |
+          for file in target/evidence/baseline.json target/evidence/distributed.json target/evidence/three.json; do
+            test -f "$file" && cat "$file" || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pocketstation-host-evidence
+          if-no-files-found: warn
+          path: |
+            target/evidence/baseline.json
+            target/evidence/distributed.json
+            target/evidence/three.json
+            native/build/backend-manifest.json
+
+  android:
+    name: Android ARM64 cross-build and ELF inspection
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain and Android target
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-linux-android
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/android-ndk-r27c
+          key: android-ndk-r27c
+
+      - name: Install Android NDK r27c
+        run: |
+          if [ ! -d "$RUNNER_TEMP/android-ndk-r27c" ]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/ndk.zip" \
+              https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+            unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          fi
+          echo "ANDROID_NDK=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: vendor/llama.cpp
+          key: llama-${{ env.LLAMA_PIN }}
+
+      - name: Build, inspect ELF and package ARM64
+        run: ./scripts/build-android.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pocketstation-android-arm64
+          if-no-files-found: error
+          path: |
+            dist/pocketstation-android-arm64.tar.gz
+            dist/pocketstation-android-arm64.tar.gz.sha256

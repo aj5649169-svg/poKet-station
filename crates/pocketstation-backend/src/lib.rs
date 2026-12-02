@@ -1,0 +1,19 @@
+//! Process adapter for the pinned llama.cpp RPC backend.
+//!
+//! The Rust control plane never speaks the raw RPC data plane itself. It
+//! launches or connects to `ggml-rpc-server`, runs the native executor and
+//! validates evidence from both processes.
+
+pub mod executor;
+pub mod hostinfo;
+pub mod paths;
+pub mod process;
+
+pub use executor::{
+    escape_bytes, run_inference, DeviceReport, ExecutorMetric, ExecutorOutput, InferenceRequest,
+};
+pub use paths::{
+    manifest_for_paths, sha256_file, BackendError, BackendManifest, BackendPaths,
+    EXPECTED_LLAMA_PIN, EXPECTED_LLAMA_TAG,
+};
+pub use process::{spawn_worker, SpawnedWorker, WorkerSet};

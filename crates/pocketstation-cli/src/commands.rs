@@ -1,0 +1,793 @@
+//! Command implementations and evidence checks.
+
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use pocketstation_backend::{
+    escape_bytes, hostinfo, run_inference, sha256_file, BackendError, BackendPaths,
+    InferenceRequest, WorkerSet, EXPECTED_LLAMA_PIN,
+};
+use pocketstation_core::plan::plan as build_plan;
+use pocketstation_core::{Endpoint, GgufModel, ModelSummary, NodeBudget, PlanConfig, PlanInput};
+use sha2::{Digest, Sha256};
+
+use crate::report::{
+    BenchmarkReport, MetricReport, ModelReport, OutputReport, PromptReport, RunReport,
+    VerificationReport, WorkerReport,
+};
+use crate::{BaselineArgs, BenchmarkArgs, CommandError, PlanArgs, RunArgs, StatusArgs, WorkerArgs};
+
+pub struct CliOptions {
+    pub backend_dir: Option<PathBuf>,
+    pub verify_backend: bool,
+    pub json: bool,
+}
+
+fn backend(options: &CliOptions) -> Result<BackendPaths, CommandError> {
+    BackendPaths::discover(options.backend_dir.as_deref(), options.verify_backend)
+        .map_err(map_backend)
+}
+
+fn map_backend(error: BackendError) -> CommandError {
+    match error {
+        BackendError::TooFewWorkers { .. }
+        | BackendError::Participation(_)
+        | BackendError::InvalidEvidence(_) => CommandError::evidence(error.to_string()),
+        BackendError::WorkerStartup { .. }
+        | BackendError::Timeout { .. }
+        | BackendError::ExecutorFailed { .. }
+        | BackendError::Spawn(_) => CommandError::runtime(error),
+        other => CommandError::backend(other.to_string()),
+    }
+}
+
+fn parse_size(text: &str) -> Result<u64, CommandError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::usage("memory size is empty"));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    const SUFFIXES: [(&str, u64); 11] = [
+        ("TIB", 1 << 40),
+        ("GIB", 1 << 30),
+        ("MIB", 1 << 20),
+        ("KIB", 1 << 10),
+        ("TB", 1_000_000_000_000),
+        ("GB", 1_000_000_000),
+        ("MB", 1_000_000),
+        ("KB", 1_000),
+        ("G", 1 << 30),
+        ("M", 1 << 20),
+        ("K", 1 << 10),
+    ];
+    for (suffix, multiplier) in SUFFIXES {
+        if let Some(number) = upper.strip_suffix(suffix) {
+            let value = number
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| CommandError::usage(format!("invalid memory size {text:?}")))?;
+            return value
+                .checked_mul(multiplier)
+                .ok_or_else(|| CommandError::usage(format!("memory size {text:?} overflows")));
+        }
+    }
+    if let Some(number) = upper.strip_suffix('B') {
+        return number
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| CommandError::usage(format!("invalid memory size {text:?}")));
+    }
+    upper
+        .parse::<u64>()
+        .map_err(|_| CommandError::usage(format!("invalid memory size {text:?}")))
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn load_model(path: &Path) -> Result<(ModelSummary, ModelReport), CommandError> {
+    let model =
+        GgufModel::from_path(path).map_err(|error| CommandError::model(error.to_string()))?;
+    let summary = model
+        .summary()
+        .map_err(|error| CommandError::model(error.to_string()))?;
+    let sha = sha256_file(path).map_err(map_backend)?;
+    let report = ModelReport::from_summary(&summary, sha);
+    Ok((summary, report))
+}
+
+pub fn worker(options: &CliOptions, args: WorkerArgs) -> Result<(), CommandError> {
+    let bind: IpAddr = args
+        .bind
+        .parse()
+        .map_err(|_| CommandError::usage(format!("invalid bind address {:?}", args.bind)))?;
+    if args.port == 0 {
+        return Err(CommandError::usage("port must be in 1..=65535"));
+    }
+    if args.threads == 0 {
+        return Err(CommandError::usage("threads must be positive"));
+    }
+    if !bind.is_loopback() && !args.allow_trusted_lan {
+        return Err(CommandError::usage(
+            "refusing non-loopback bind without --allow-trusted-lan; raw RPC is unauthenticated",
+        ));
+    }
+    if !bind.is_loopback() {
+        let port = args.port;
+        eprintln!(
+            "WARNING: binding raw, unauthenticated llama.cpp RPC on {bind}:{port}. \
+             Use only an isolated trusted LAN you control. Never forward this port."
+        );
+    }
+
+    let backend = backend(options)?;
+
+    let mut command = std::process::Command::new(&backend.rpc_server);
+    command
+        .arg("-H")
+        .arg(bind.to_string())
+        .arg("-p")
+        .arg(args.port.to_string())
+        .arg("-t")
+        .arg(args.threads.to_string());
+    if let Some(cache) = &args.cache_dir {
+        command.arg("-c").arg(cache);
+    }
+    if std::env::var_os("GGML_RPC_DEBUG").is_none() {
+        command.env("GGML_RPC_DEBUG", "2");
+    }
+    exec_worker(command, &backend.rpc_server)
+}
+
+#[cfg(unix)]
+fn exec_worker(mut command: std::process::Command, binary: &Path) -> Result<(), CommandError> {
+    use std::os::unix::process::CommandExt;
+    let error = command.exec();
+    Err(CommandError::runtime(format!(
+        "failed to exec {}: {error}",
+        binary.display()
+    )))
+}
+
+#[cfg(not(unix))]
+fn exec_worker(mut command: std::process::Command, binary: &Path) -> Result<(), CommandError> {
+    let status = command.status().map_err(|error| {
+        CommandError::runtime(format!("failed to start {}: {error}", binary.display()))
+    })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(CommandError::runtime(format!(
+            "{} exited with {status}",
+            binary.display()
+        )))
+    }
+}
+
+pub fn status(options: &CliOptions, args: StatusArgs) -> Result<(), CommandError> {
+    let endpoints = parse_endpoints(&args.workers)?;
+    let timeout = Duration::from_millis(args.timeout_ms.max(1));
+    let mut results = Vec::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        let started = Instant::now();
+        let mut reachable = false;
+        if let Some(address) = (endpoint.host.as_str(), endpoint.port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut addresses| addresses.next())
+        {
+            reachable = TcpStream::connect_timeout(&address, timeout).is_ok();
+        }
+        results.push(serde_json::json!({
+            "endpoint": endpoint.to_string(),
+            "tcp_reachable": reachable,
+            "latency_ms": started.elapsed().as_secs_f64() * 1000.0,
+            "protocol_verified": false,
+            "note": "TCP reachability only; this does not authenticate the peer or verify RPC protocol compatibility"
+        }));
+    }
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".to_owned())
+        );
+    } else {
+        for result in &results {
+            println!(
+                "{}: {} ({:.1} ms)",
+                result["endpoint"].as_str().unwrap_or("?"),
+                if result["tcp_reachable"].as_bool().unwrap_or(false) {
+                    "reachable"
+                } else {
+                    "unreachable"
+                },
+                result["latency_ms"].as_f64().unwrap_or(0.0)
+            );
+        }
+        println!(
+            "note: TCP reachability only; raw RPC authentication and protocol version are not verified"
+        );
+    }
+    Ok(())
+}
+
+fn parse_endpoints(texts: &[String]) -> Result<Vec<Endpoint>, CommandError> {
+    Endpoint::parse_all(texts).map_err(|error| CommandError::usage(error.to_string()))
+}
+
+pub fn plan(options: &CliOptions, args: PlanArgs) -> Result<(), CommandError> {
+    let (model, _) = load_model(&args.model)?;
+    let ctx = u64::from(args.ctx);
+    let reserve = parse_size(&args.worker_reserve)?;
+    let scratch = parse_size(&args.scratch)?;
+    let controller_reserve = parse_size(&args.controller_reserve)?;
+    let controller_available = match &args.controller_memory {
+        Some(text) => parse_size(text)?,
+        None => hostinfo::memory_info()
+            .map(|info| info.available_bytes)
+            .ok_or_else(|| {
+                CommandError::model(
+                    "cannot read /proc/meminfo; pass --controller-memory explicitly",
+                )
+            })?,
+    };
+
+    if args.workers.is_empty() {
+        return Err(CommandError::usage("at least one --worker is required"));
+    }
+    let mut nodes = Vec::with_capacity(args.workers.len());
+    for spec in &args.workers {
+        let (endpoint_text, size_text) = spec.rsplit_once('=').ok_or_else(|| {
+            CommandError::usage(format!(
+                "worker {spec:?} must be HOST:PORT=SIZE, e.g. 192.168.1.21:50052=3GiB"
+            ))
+        })?;
+        let endpoint = Endpoint::parse(endpoint_text)
+            .map_err(|error| CommandError::usage(error.to_string()))?;
+        let available = parse_size(size_text)?;
+        nodes.push(NodeBudget {
+            endpoint: endpoint.to_string(),
+            available_bytes: available,
+            reserve_bytes: reserve,
+            cap_bytes: None,
+        });
+    }
+
+    let input = PlanInput {
+        model,
+        controller_available_bytes: controller_available,
+        controller_reserve_bytes: controller_reserve,
+        nodes,
+        config: PlanConfig {
+            ctx_tokens: ctx,
+            scratch_bytes_per_node: scratch,
+        },
+    };
+    let result = build_plan(&input).map_err(|error| CommandError::model(error.to_string()))?;
+
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    println!("model bytes: {}", result.model_bytes);
+    println!("weight bytes: {}", result.weight_bytes);
+    println!(
+        "layers: {} at ctx {}; estimated weight/layer {} B; FP16 KV/layer {} B",
+        result.block_count,
+        result.ctx_tokens,
+        result.weight_bytes_per_layer,
+        result.kv_bytes_per_layer
+    );
+    println!(
+        "{:<28} {:>12} {:>7} {:>10} {:>12} {:>10}",
+        "worker", "usable", "layers", "weights", "required", "headroom"
+    );
+    for node in &result.nodes {
+        println!(
+            "{:<28} {:>12} {:>7} {:>10} {:>12} {:>10}",
+            node.endpoint,
+            node.usable_bytes,
+            node.assigned_layers.end_exclusive - node.assigned_layers.start,
+            node.assigned_weight_bytes,
+            node.total_required_bytes,
+            node.headroom_bytes
+        );
+    }
+    println!(
+        "requested tensor split: {:?}",
+        result.requested_tensor_split
+    );
+    println!("placement confidence: {}", result.placement_confidence);
+    for note in &result.notes {
+        println!("note: {note}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct RunConfig {
+    model: PathBuf,
+    prompt: String,
+    ctx: u32,
+    max_tokens: u32,
+    threads: u32,
+    workers: Vec<String>,
+    spawn_workers: Option<usize>,
+    base_port: u16,
+    tensor_split: Option<String>,
+    timeout: u64,
+    worker_logs: Option<PathBuf>,
+    allow_trusted_lan: bool,
+    allow_unverified_compute: bool,
+}
+
+impl From<&RunArgs> for RunConfig {
+    fn from(args: &RunArgs) -> Self {
+        Self {
+            model: args.model.clone(),
+            prompt: args.prompt.clone(),
+            ctx: args.ctx,
+            max_tokens: args.max_tokens,
+            threads: args.threads,
+            workers: args.workers.clone(),
+            spawn_workers: args.spawn_workers,
+            base_port: args.base_port,
+            tensor_split: args.tensor_split.clone(),
+            timeout: args.timeout,
+            worker_logs: args.worker_logs.clone(),
+            allow_trusted_lan: args.allow_trusted_lan,
+            allow_unverified_compute: args.allow_unverified_compute,
+        }
+    }
+}
+
+impl From<&BenchmarkArgs> for RunConfig {
+    fn from(args: &BenchmarkArgs) -> Self {
+        Self {
+            model: args.model.clone(),
+            prompt: args.prompt.clone(),
+            ctx: args.ctx,
+            max_tokens: args.max_tokens,
+            threads: args.threads,
+            workers: args.workers.clone(),
+            spawn_workers: args.spawn_workers,
+            base_port: args.base_port,
+            tensor_split: args.tensor_split.clone(),
+            timeout: args.timeout,
+            worker_logs: args.worker_logs.clone(),
+            allow_trusted_lan: args.allow_trusted_lan,
+            allow_unverified_compute: args.allow_unverified_compute,
+        }
+    }
+}
+
+fn resolve_workers(config: &RunConfig) -> Result<(Vec<Endpoint>, bool), CommandError> {
+    if !config.workers.is_empty() && config.spawn_workers.is_some() {
+        return Err(CommandError::usage(
+            "use either --worker endpoints or --spawn-workers, not both",
+        ));
+    }
+    if config.workers.is_empty() && config.spawn_workers.is_none() {
+        return Err(CommandError::usage(
+            "provide at least two --worker endpoints or --spawn-workers N",
+        ));
+    }
+
+    if let Some(count) = config.spawn_workers {
+        if count < 2 {
+            return Err(CommandError::usage(
+                "distributed execution needs at least two workers; use the baseline command for one device",
+            ));
+        }
+        let mut endpoints = Vec::with_capacity(count);
+        for index in 0..count {
+            let port = u32::from(config.base_port)
+                .checked_add(index as u32)
+                .filter(|port| *port <= 65535)
+                .ok_or_else(|| CommandError::usage("worker port range overflows 65535"))?;
+            endpoints.push(Endpoint {
+                host: "127.0.0.1".to_owned(),
+                port: port as u16,
+            });
+        }
+        return Ok((endpoints, true));
+    }
+
+    let endpoints = parse_endpoints(&config.workers)?;
+    if endpoints.len() < 2 {
+        return Err(CommandError::usage(
+            "distributed execution needs at least two workers; use the baseline command for one device",
+        ));
+    }
+    if !config.allow_trusted_lan && endpoints.iter().any(|endpoint| !endpoint.is_loopback()) {
+        return Err(CommandError::usage(
+            "non-loopback workers require --allow-trusted-lan; raw RPC is unauthenticated and unencrypted",
+        ));
+    }
+    if !config.allow_unverified_compute {
+        return Err(CommandError::usage(
+            "manual workers cannot report compute traces to the controller; pass --allow-unverified-compute \
+             to accept allocation-only evidence, or use --spawn-workers for a verified host run",
+        ));
+    }
+    Ok((endpoints, false))
+}
+
+fn parse_tensor_split(text: Option<&str>, expected: usize) -> Result<Vec<f32>, CommandError> {
+    let Some(text) = text else {
+        return Ok(vec![1.0; expected]);
+    };
+    let mut values = Vec::new();
+    for part in text.split(',') {
+        let value = part
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| CommandError::usage(format!("invalid --tensor-split value {part:?}")))?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err(CommandError::usage(
+                "tensor split values must be finite and positive",
+            ));
+        }
+        values.push(value);
+    }
+    if values.len() != expected {
+        return Err(CommandError::usage(format!(
+            "--tensor-split has {} values but {} workers are configured",
+            values.len(),
+            expected
+        )));
+    }
+    Ok(values)
+}
+
+fn temp_log_dir() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("pocketstation-{}-{nanos}", std::process::id()))
+}
+
+fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, CommandError> {
+    let backend = backend(options)?;
+    let (_summary, model_report) = load_model(&config.model)?;
+    let (endpoints, spawned) = resolve_workers(config)?;
+    let split = parse_tensor_split(config.tensor_split.as_deref(), endpoints.len())?;
+
+    let log_dir = config.worker_logs.clone().unwrap_or_else(temp_log_dir);
+    let mut workers = if spawned {
+        Some(
+            WorkerSet::spawn(&endpoints, &backend, config.threads, &log_dir)
+                .map_err(map_backend)?,
+        )
+    } else {
+        None
+    };
+    let cpu_before = workers.as_ref().map(WorkerSet::cpu_ticks);
+
+    let request = InferenceRequest {
+        model: config.model.clone(),
+        prompt: config.prompt.clone(),
+        ctx: config.ctx,
+        max_tokens: config.max_tokens,
+        threads: config.threads,
+        endpoints: endpoints.clone(),
+        tensor_split: split,
+        timeout: Duration::from_secs(config.timeout.max(1)),
+        baseline: false,
+    };
+
+    let output = match run_inference(&backend, &request) {
+        Ok(output) => output,
+        Err(error) => {
+            if let Some(mut workers) = workers.take() {
+                workers.terminate_all();
+            }
+            return Err(map_backend(error));
+        }
+    };
+
+    let logs = workers.as_ref().map(WorkerSet::logs);
+    let cpu_after = workers.as_ref().map(WorkerSet::cpu_ticks);
+
+    let mut worker_reports = Vec::with_capacity(endpoints.len());
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let needle = endpoint.to_string();
+        let allocated_bytes = output
+            .evidence
+            .model_buffers
+            .iter()
+            .filter(|(device, _)| device.starts_with("RPC") && device.contains(&needle))
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        let graph_compute_messages = logs.as_ref().map(|logs| {
+            logs.get(index)
+                .map(|log| log.matches("GRAPH_COMPUTE").count())
+                .unwrap_or(0)
+        });
+        let cpu_time_ms = match (
+            cpu_before
+                .as_ref()
+                .and_then(|before| before.get(index).copied().flatten()),
+            cpu_after
+                .as_ref()
+                .and_then(|after| after.get(index).copied().flatten()),
+        ) {
+            (Some(before), Some(after)) => {
+                Some(hostinfo::ticks_to_millis(after.saturating_sub(before)))
+            }
+            _ => None,
+        };
+        worker_reports.push(WorkerReport {
+            endpoint: needle,
+            allocated_bytes,
+            graph_compute_messages,
+            cpu_time_ms,
+            log_path: if spawned {
+                workers.as_ref().map(|workers| {
+                    workers.workers()[index]
+                        .log_path
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            } else {
+                None
+            },
+        });
+    }
+
+    // Explicitly stop workers before reporting; no background processes remain.
+    if let Some(mut workers) = workers.take() {
+        workers.terminate_all();
+    }
+
+    let participating = worker_reports
+        .iter()
+        .filter(|worker| worker.allocated_bytes > 0)
+        .count();
+    if participating < 2 {
+        return Err(CommandError::evidence(format!(
+            "only {participating} worker(s) reported nonzero model allocation; refusing to report distributed success"
+        )));
+    }
+
+    let compute_verified = if spawned {
+        let silent: Vec<&str> = worker_reports
+            .iter()
+            .filter(|worker| worker.graph_compute_messages.unwrap_or(0) == 0)
+            .map(|worker| worker.endpoint.as_str())
+            .collect();
+        if !silent.is_empty() {
+            return Err(CommandError::evidence(format!(
+                "worker(s) never received GRAPH_COMPUTE: {}; inference was not distributed across all requested workers",
+                silent.join(", ")
+            )));
+        }
+        true
+    } else {
+        false
+    };
+
+    let prompt_hash = hash_bytes(config.prompt.as_bytes());
+    let output_hash = hash_bytes(&output.stdout);
+    let report = RunReport {
+        schema: 1,
+        mode: if spawned {
+            "multiprocess_host".to_owned()
+        } else {
+            "manual_workers".to_owned()
+        },
+        model: model_report,
+        prompt: PromptReport {
+            bytes: config.prompt.len(),
+            sha256: prompt_hash,
+        },
+        ctx: config.ctx,
+        max_tokens: config.max_tokens,
+        output: OutputReport {
+            bytes: output.stdout.len(),
+            sha256: output_hash,
+            escaped: escape_bytes(&output.stdout),
+        },
+        metrics: MetricReport::new(&output.metric),
+        evidence: output.evidence,
+        workers: worker_reports,
+        verification: VerificationReport {
+            status: if compute_verified {
+                "allocation_and_compute_verified".to_owned()
+            } else {
+                "allocation_verified_compute_not_observed".to_owned()
+            },
+            distributed_allocation_verified: true,
+            distributed_compute_verified: compute_verified,
+            notes: vec![
+                "Multiprocess host runs share physical RAM; this is not pooled phone memory.".to_owned(),
+                "Allocations are reported by the pinned llama.cpp loader; they are not RSS measurements.".to_owned(),
+                if compute_verified {
+                    "Each spawned worker logged at least one GRAPH_COMPUTE command.".to_owned()
+                } else {
+                    "Remote worker logs were not available; compute participation is not proven by this report.".to_owned()
+                },
+            ],
+        },
+    };
+    Ok(report)
+}
+
+pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandError> {
+    let backend = backend(options)?;
+    let (_, model_report) = load_model(&args.model)?;
+    let request = InferenceRequest {
+        model: args.model,
+        prompt: args.prompt.clone(),
+        ctx: args.ctx,
+        max_tokens: args.max_tokens,
+        threads: args.threads,
+        endpoints: Vec::new(),
+        tensor_split: Vec::new(),
+        timeout: Duration::from_secs(args.timeout.max(1)),
+        baseline: true,
+    };
+    let output = run_inference(&backend, &request).map_err(map_backend)?;
+    let report = RunReport {
+        schema: 1,
+        mode: "single_device_baseline".to_owned(),
+        model: model_report,
+        prompt: PromptReport {
+            bytes: args.prompt.len(),
+            sha256: hash_bytes(args.prompt.as_bytes()),
+        },
+        ctx: args.ctx,
+        max_tokens: args.max_tokens,
+        output: OutputReport {
+            bytes: output.stdout.len(),
+            sha256: hash_bytes(&output.stdout),
+            escaped: escape_bytes(&output.stdout),
+        },
+        metrics: MetricReport::new(&output.metric),
+        evidence: output.evidence,
+        workers: Vec::new(),
+        verification: VerificationReport {
+            status: "baseline_only".to_owned(),
+            distributed_allocation_verified: false,
+            distributed_compute_verified: false,
+            notes: vec!["Single-device correctness reference; no distributed claim.".to_owned()],
+        },
+    };
+    print_run(options, &report);
+    Ok(())
+}
+
+pub fn run(options: &CliOptions, args: RunArgs) -> Result<(), CommandError> {
+    let config = RunConfig::from(&args);
+    let report = run_once(options, &config)?;
+    print_run(options, &report);
+    Ok(())
+}
+
+pub fn benchmark(options: &CliOptions, args: BenchmarkArgs) -> Result<(), CommandError> {
+    if args.runs == 0 {
+        return Err(CommandError::usage("--runs must be positive"));
+    }
+    let config = RunConfig::from(&args);
+    let mut reports = Vec::with_capacity(args.runs);
+    for _ in 0..args.runs {
+        reports.push(run_once(options, &config)?);
+    }
+    let first = reports
+        .first()
+        .ok_or_else(|| CommandError::runtime("no benchmark runs completed"))?;
+    let outputs_identical = reports
+        .iter()
+        .all(|report| report.output.sha256 == first.output.sha256);
+    let mut ttft: Vec<f64> = reports
+        .iter()
+        .map(|report| report.metrics.ttft_ms)
+        .collect();
+    let mut tps: Vec<f64> = reports
+        .iter()
+        .map(|report| report.metrics.decode_tokens_per_second)
+        .collect();
+    ttft.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    tps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = |values: &[f64]| values[values.len() / 2];
+
+    let report = BenchmarkReport {
+        schema: 1,
+        runs: reports.len(),
+        model: first.model.clone(),
+        prompt: first.prompt.clone(),
+        outputs_identical,
+        median_ttft_ms: median(&ttft),
+        median_decode_tokens_per_second: median(&tps),
+        per_run: reports
+            .iter()
+            .map(|report| report.metrics.clone())
+            .collect(),
+        verification: first.verification.clone(),
+    };
+
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        println!("mode: {} repeated runs", report.runs);
+        for (index, metrics) in report.per_run.iter().enumerate() {
+            println!(
+                "run {}: ttft {:.2} ms, decode {:.2} tok/s, output tokens {}",
+                index + 1,
+                metrics.ttft_ms,
+                metrics.decode_tokens_per_second,
+                metrics.output_tokens
+            );
+        }
+        println!(
+            "median: ttft {:.2} ms, decode {:.2} tok/s",
+            report.median_ttft_ms, report.median_decode_tokens_per_second
+        );
+        println!("outputs identical: {}", report.outputs_identical);
+        println!("verification: {}", report.verification.status);
+    }
+    Ok(())
+}
+
+fn print_run(options: &CliOptions, report: &RunReport) {
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(report).unwrap_or_default()
+        );
+        return;
+    }
+    println!("mode: {}", report.mode);
+    println!(
+        "model: {} bytes, sha256 {}, {} layers, precision {}",
+        report.model.bytes, report.model.sha256, report.model.block_count, report.model.precision
+    );
+    println!(
+        "output: {} bytes, sha256 {}",
+        report.output.bytes, report.output.sha256
+    );
+    println!("output (escaped): {}", report.output.escaped);
+    println!(
+        "ttft {:.2} ms, total {:.2} ms, decode {:.2} tok/s ({} tokens)",
+        report.metrics.ttft_ms,
+        report.metrics.total_ms,
+        report.metrics.decode_tokens_per_second,
+        report.metrics.output_tokens
+    );
+    if !report.workers.is_empty() {
+        println!("workers:");
+        for worker in &report.workers {
+            println!(
+                "  {} allocated={} B graph_compute={} cpu_ms={} log={}",
+                worker.endpoint,
+                worker.allocated_bytes,
+                worker
+                    .graph_compute_messages
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                worker
+                    .cpu_time_ms
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                worker.log_path.as_deref().unwrap_or("remote")
+            );
+        }
+    }
+    println!("verification: {}", report.verification.status);
+    println!("backend pin: {}", EXPECTED_LLAMA_PIN);
+    for note in &report.verification.notes {
+        println!("note: {note}");
+    }
+}

@@ -1,0 +1,259 @@
+mod commands;
+mod report;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pocketstation",
+    version,
+    about = "Experimental distributed llama.cpp inference across trusted local devices",
+    long_about = None
+)]
+struct Cli {
+    /// Directory containing pocketstation-exec and ggml-rpc-server.
+    #[arg(long, global = true, value_name = "DIR")]
+    backend_dir: Option<PathBuf>,
+
+    /// Skip backend SHA-256 verification (development only).
+    #[arg(long, global = true)]
+    allow_unverified_backend: bool,
+
+    /// Emit machine-readable JSON.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run one RPC worker in the foreground.
+    Worker(WorkerArgs),
+    /// Probe worker TCP reachability (not RPC authentication or version).
+    Status(StatusArgs),
+    /// Estimate contiguous layer placement for declared worker memory.
+    Plan(PlanArgs),
+    /// Run the model on the local CPU alone as a correctness baseline.
+    Baseline(BaselineArgs),
+    /// Run one model across two or more RPC workers.
+    Run(RunArgs),
+    /// Repeat a distributed run and report median timings.
+    Benchmark(BenchmarkArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct WorkerArgs {
+    /// Address to bind. Loopback is the default.
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: String,
+    #[arg(long, default_value_t = 50052)]
+    port: u16,
+    #[arg(long, default_value_t = 2)]
+    threads: u32,
+    /// Required to bind a non-loopback address. The RPC data plane is unauthenticated.
+    #[arg(long)]
+    allow_trusted_lan: bool,
+    /// Enables the upstream RPC server's local file cache.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+struct StatusArgs {
+    /// Worker endpoints as HOST:PORT.
+    #[arg(long = "worker", required = true)]
+    workers: Vec<String>,
+    #[arg(long, default_value_t = 500)]
+    timeout_ms: u64,
+}
+
+#[derive(Debug, clap::Args)]
+struct PlanArgs {
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long, default_value_t = 512)]
+    ctx: u32,
+    /// Worker capacity as HOST:PORT=SIZE, e.g. 192.168.1.21:50052=3GiB.
+    #[arg(long = "worker", required = true)]
+    workers: Vec<String>,
+    /// Reserve subtracted from every worker's declared capacity.
+    #[arg(long, default_value = "256MiB")]
+    worker_reserve: String,
+    /// Controller reserve subtracted from observed available memory.
+    #[arg(long, default_value = "256MiB")]
+    controller_reserve: String,
+    /// Per-worker scratch/graph budget included in the estimate.
+    #[arg(long, default_value = "32MiB")]
+    scratch: String,
+    /// Override controller available memory instead of reading /proc/meminfo.
+    #[arg(long)]
+    controller_memory: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct BaselineArgs {
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long, default_value_t = 512)]
+    ctx: u32,
+    #[arg(long, default_value_t = 16)]
+    max_tokens: u32,
+    #[arg(long, default_value_t = 2)]
+    threads: u32,
+    #[arg(long, default_value_t = 120)]
+    timeout: u64,
+}
+
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long, default_value_t = 512)]
+    ctx: u32,
+    #[arg(long, default_value_t = 16)]
+    max_tokens: u32,
+    #[arg(long, default_value_t = 2)]
+    threads: u32,
+    /// Existing worker endpoints as HOST:PORT (repeatable).
+    #[arg(long = "worker")]
+    workers: Vec<String>,
+    /// Spawn this many loopback workers for a host multiprocess run.
+    #[arg(long)]
+    spawn_workers: Option<usize>,
+    #[arg(long, default_value_t = 50052)]
+    base_port: u16,
+    /// Relative layer split, e.g. 2,1. Defaults to equal weights.
+    #[arg(long)]
+    tensor_split: Option<String>,
+    #[arg(long, default_value_t = 180)]
+    timeout: u64,
+    /// Directory for spawned worker logs (defaults to a temporary directory).
+    #[arg(long)]
+    worker_logs: Option<PathBuf>,
+    /// Allow connecting to non-loopback endpoints. Raw RPC is unauthenticated.
+    #[arg(long)]
+    allow_trusted_lan: bool,
+    /// Accept allocation evidence without remote compute traces (remote phones).
+    #[arg(long)]
+    allow_unverified_compute: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct BenchmarkArgs {
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long, default_value_t = 512)]
+    ctx: u32,
+    #[arg(long, default_value_t = 16)]
+    max_tokens: u32,
+    #[arg(long, default_value_t = 2)]
+    threads: u32,
+    #[arg(long = "worker")]
+    workers: Vec<String>,
+    #[arg(long)]
+    spawn_workers: Option<usize>,
+    #[arg(long, default_value_t = 50052)]
+    base_port: u16,
+    #[arg(long)]
+    tensor_split: Option<String>,
+    #[arg(long, default_value_t = 180)]
+    timeout: u64,
+    #[arg(long)]
+    worker_logs: Option<PathBuf>,
+    #[arg(long)]
+    allow_trusted_lan: bool,
+    #[arg(long)]
+    allow_unverified_compute: bool,
+    #[arg(long, default_value_t = 3)]
+    runs: usize,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let options = cli.options();
+    let result = match cli.command {
+        Command::Worker(args) => commands::worker(&options, args),
+        Command::Status(args) => commands::status(&options, args),
+        Command::Plan(args) => commands::plan(&options, args),
+        Command::Baseline(args) => commands::baseline(&options, args),
+        Command::Run(args) => commands::run(&options, args),
+        Command::Benchmark(args) => commands::benchmark(&options, args),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pocketstation: {error}");
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+pub(crate) struct CommandError {
+    message: String,
+    code: u8,
+}
+
+impl CommandError {
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: 2,
+        }
+    }
+    pub fn model(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: 3,
+        }
+    }
+    pub fn backend(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: 4,
+        }
+    }
+    pub fn evidence(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: 5,
+        }
+    }
+    pub fn runtime(error: impl std::fmt::Display) -> Self {
+        Self {
+            message: error.to_string(),
+            code: 6,
+        }
+    }
+    pub fn exit_code(&self) -> u8 {
+        self.code
+    }
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+pub(crate) use commands::CliOptions;
+
+impl Cli {
+    pub(crate) fn options(&self) -> CliOptions {
+        CliOptions {
+            backend_dir: self.backend_dir.clone(),
+            verify_backend: !self.allow_unverified_backend,
+            json: self.json,
+        }
+    }
+}
