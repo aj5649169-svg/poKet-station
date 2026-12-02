@@ -1,0 +1,10 @@
+/target
+/.tools
+/vendor
+/native/build
+/native/build-*
+/dist
+/fixtures/generated
+*.gguf
+*.log
+.DS_Store

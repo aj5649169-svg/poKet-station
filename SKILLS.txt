@@ -1,0 +1,7 @@
+Pocket Station agent skills index
+
+.agents/skills/distributed-inference/SKILL.md — real distributed inference, memory planning and correctness
+.agents/skills/android-arm64/SKILL.md — Termux, NDK, Android ABI and binary verification
+.agents/skills/rust-ffi/SKILL.md — Rust orchestration and native backend boundary
+.agents/skills/network-security/SKILL.md — bounded networking, RPC safety and privacy
+.agents/skills/verification/SKILL.md — tests, CI, artifacts, evidence and checkpointing
