@@ -1,1 +1,213 @@
-# poKet-station
+# Pocket Station
+
+**Experimental distributed llama.cpp inference across a few local ARM64 devices.**
+
+Pocket Station runs **one GGUF language model across two to four participating
+devices** on a trusted local network. A controller displays the output while
+separate worker processes hold and compute assigned parts of the model. It
+distributes model storage and computation; it does **not** merge physical RAM
+into one address space and does **not** promise that Wi-Fi makes inference
+faster.
+
+The first interface is a Termux/Linux CLI. There is no APK, Android GUI, cloud
+service or LittleBit Chat integration.
+
+## Status (verified 2026-12-02)
+
+| Gate | Status |
+|---|---|
+| P0: real host distributed inference, one model, ≥2 useful workers | **PASS** (multiprocess host) |
+| P1: Rust CLI, checked planner, explicit failure handling | **PASS** |
+| P2: Android ARM64 cross-build, ELF inspection, checksummed package | **PASS (build/inspection)** |
+| P2: Termux/physical-phone runtime | **NOT RUN** |
+| P3: CI green on the implementation commit | **PENDING / see the ledger** |
+| P4: physical multi-phone, F16 capacity demonstration | **NOT RUN** |
+
+Headline host result: a 4-block synthetic F16 fixture produced **byte-identical
+output** on one CPU and on two RPC workers. Each worker reported nonzero model
+allocation and logged `GRAPH_COMPUTE`; a three-worker run also passed. These are
+functional results on a sandbox host, not phone benchmarks.
+
+Details, exact hashes and commands: [`docs/verification.md`](docs/verification.md).
+
+## Architecture
+
+```
+Controller: Rust CLI + pocketstation-exec (llama.cpp)
+   |-- raw TCP RPC --> ggml-rpc-server #1 --> CPU backend (AArch64/phone)
+   |-- raw TCP RPC --> ggml-rpc-server #2 --> CPU backend
+   `-- optional -----> ggml-rpc-server #N
+```
+
+- **Rust** owns the CLI, GGUF metadata, memory planning, worker lifecycle,
+  deadlines, metrics and evidence validation.
+- **llama.cpp at `b12249` (`6122b566…`)** owns GGUF loading, layer/KV placement,
+  graph scheduling and kernels. The native executor is a narrow process
+  boundary over upstream `llama` and `ggml-rpc` libraries.
+- The topology is a **star**, not peer-to-peer pipelining. The controller reads
+  the GGUF and streams weights to remote buffers; workers do not need the model
+  file. KV cache lives with the layers that use it.
+- A plan is a **request**, not proof. Effective placement comes from the loader;
+  a run must show allocation and compute evidence.
+
+See [`docs/architecture.md`](docs/architecture.md) and
+[`docs/adr/0001-backend-selection.md`](docs/adr/0001-backend-selection.md).
+
+## Build on Linux
+
+Requirements: Rust 1.90 (pinned in `rust-toolchain.toml`), CMake ≥ 3.20, Ninja,
+a C++17 compiler, Git, Python 3 with NumPy and PyYAML for the fixture.
+
+```bash
+./scripts/fetch-llama.sh          # exact llama.cpp pin, not committed
+./scripts/build-backend.sh        # executables + backend-manifest.json
+cargo build --release --locked --workspace
+```
+
+For the synthetic fixture:
+
+```bash
+python3 -m pip install --target .tools/pylibs numpy pyyaml
+./scripts/gen-fixture.sh
+```
+
+`-DGGML_OPENMP=OFF` is intentional: this project uses ggml's own thread pool so
+the same build does not depend on a host OpenMP runtime. It is not a claim that
+OpenMP is unavailable everywhere.
+
+## Quick start (host, no phones)
+
+Terminal 1 and 2:
+
+```bash
+pocketstation worker --bind 127.0.0.1 --port 50052 --backend-dir native/build
+pocketstation worker --bind 127.0.0.1 --port 50053 --backend-dir native/build
+```
+
+Terminal 3:
+
+```bash
+pocketstation status --worker 127.0.0.1:50052 --worker 127.0.0.1:50053
+
+pocketstation plan --model fixtures/generated/tiny-pocket-f16.gguf --ctx 64 \
+  --worker 127.0.0.1:50052=4MiB --worker 127.0.0.1:50053=4MiB \
+  --scratch 256KiB --worker-reserve 0 --controller-reserve 0
+
+pocketstation baseline --model fixtures/generated/tiny-pocket-f16.gguf \
+  --prompt "hello" --ctx 64 --max-tokens 8
+
+pocketstation run --model fixtures/generated/tiny-pocket-f16.gguf \
+  --prompt "hello" --ctx 64 --max-tokens 8 \
+  --worker 127.0.0.1:50052 --worker 127.0.0.1:50053 \
+  --allow-unverified-compute
+```
+
+For a fully self-verifying host run, let the CLI spawn and observe the workers:
+
+```bash
+pocketstation run --spawn-workers 2 --base-port 50052 \
+  --model fixtures/generated/tiny-pocket-f16.gguf \
+  --prompt "hello" --ctx 64 --max-tokens 8 --json
+
+pocketstation benchmark --spawn-workers 2 --runs 3 \
+  --model fixtures/generated/tiny-pocket-f16.gguf \
+  --prompt "hello" --ctx 64 --max-tokens 8
+```
+
+Run the integration test:
+
+```bash
+./scripts/test-distributed.sh
+```
+
+It fails unless at least two workers report allocation, every spawned worker
+logs `GRAPH_COMPUTE`, and distributed output equals the baseline byte-for-byte.
+It also runs a three-worker session. Host workers share physical RAM; this is
+labelled `multiprocess_host`, not pooled phone memory.
+
+## Commands
+
+```
+pocketstation worker     --bind 127.0.0.1 --port 50052 [--threads N] [--allow-trusted-lan]
+pocketstation status     --worker HOST:PORT [--worker ...] [--timeout-ms N]
+pocketstation plan       --model FILE --ctx N --worker HOST:PORT=SIZE [--json]
+pocketstation baseline   --model FILE --prompt TEXT [--ctx N] [--max-tokens N]
+pocketstation run        --model FILE --prompt TEXT (--worker HOST:PORT ... | --spawn-workers N)
+pocketstation benchmark  --model FILE --prompt TEXT --spawn-workers N [--runs N]
+```
+
+`status` checks TCP reachability only; it does not authenticate a peer or verify
+the RPC protocol. `plan` reads real GGUF metadata and treats worker memory as an
+operator-declared, point-in-time estimate. `run` refuses to report success
+without evidence.
+
+Global options: `--backend-dir DIR`, `--allow-unverified-backend` (development
+only), `--json`.
+
+## Android ARM64 / Termux
+
+Cross-build and inspect a package with an NDK:
+
+```bash
+export ANDROID_NDK=/path/to/android-ndk-r27c
+rustup target add aarch64-linux-android
+./scripts/build-android.sh
+```
+
+This produces `dist/pocketstation-android-arm64.tar.gz` and a SHA-256 file. The
+script checks AArch64, PIE, `/system/bin/linker64`, and rejects glibc-era
+dependencies. The package contains the Rust CLI, native executor, pinned RPC
+server, licenses and the Termux guide.
+
+Install and two-phone instructions:
+[`docs/termux.md`](docs/termux.md). A phone run is **not** verified here.
+
+## Security
+
+The llama.cpp RPC channel is **unauthenticated and unencrypted**, and the pinned
+upstream deserializer is affected by the class described in
+`GHSA-j8rj-fmpv-wcxw`. The Rust control plane does not fix that data plane.
+
+- Workers bind `127.0.0.1` by default.
+- Non-loopback bind/connection requires `--allow-trusted-lan` and warns.
+- Never port-forward the RPC port or use public Wi-Fi.
+- A hotspot is reachability control, not cryptographic security.
+
+Read [`docs/security.md`](docs/security.md) before using phones.
+
+## Limitations
+
+- No transparent shared memory; devices contribute storage and compute.
+- No fault tolerance, request replay, discovery, encryption or GPU offload.
+- No physical-device performance, thermal or capacity result.
+- The synthetic fixture is not a language model; its output is arbitrary bytes.
+- Model weights are not distributed by this repository. Review the license of
+  any GGUF you run.
+- The Android ARM64 build is a cross-build; Termux runtime compatibility is
+  designed for but not physically verified.
+
+## Development
+
+```
+crates/pocketstation-core/     GGUF parsing, planner, endpoints, evidence
+crates/pocketstation-backend/  pinned backend discovery, processes, executor
+crates/pocketstation-cli/      commands and reports
+native/                        narrow llama.cpp executor + CMake
+scripts/                       fetch, build, fixture, integration, Android
+fixtures/                      deterministic synthetic model generator
+docs/                          architecture, ADR, security, Termux, verification
+```
+
+CI has independent Rust quality, real host distributed inference and Android
+ARM64 jobs: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). CI does not
+replace a phone test.
+
+## License and credits
+
+Original Pocket Station code: MIT, copyright 2026 Anuj
+(github.com/aj5649169-svg). llama.cpp/ggml are MIT by their contributors and are
+pinned, unmodified upstream. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+Research inputs: llama.cpp, Distributed Llama, Prima.cpp, DistAi,
+llama-cpp-android-node and cakess; exact revisions and the selection rationale
+are in the ADR. No third-party model weights are included.
