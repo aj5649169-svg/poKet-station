@@ -20,7 +20,7 @@ service or LittleBit Chat integration.
 | P1: Rust CLI, checked planner, explicit failure handling | **PASS** |
 | P2: Android ARM64 cross-build, ELF inspection, checksummed package | **PASS (build/inspection)** |
 | P2: Termux/physical-phone runtime | **NOT RUN** |
-| P3: CI green on the implementation commit | **PENDING / see the ledger** |
+| P3: CI green on the implementation commit | **BLOCKED** — workflow is valid, but GitHub has no Actions workflow registered for this repository |
 | P4: physical multi-phone, F16 capacity demonstration | **NOT RUN** |
 
 Headline host result: a 4-block synthetic F16 fixture produced **byte-identical
@@ -199,8 +199,11 @@ docs/                          architecture, ADR, security, Termux, verification
 ```
 
 CI has independent Rust quality, real host distributed inference and Android
-ARM64 jobs: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). CI does not
-replace a phone test.
+ARM64 jobs: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The file
+passes `actionlint` v1.7.7, but GitHub currently reports **zero registered
+workflows** for this repository, so no run exists. Enable Actions under Settings
+→ Actions → General before treating CI as evidence. CI does not replace a phone
+test.
 
 ## License and credits
 

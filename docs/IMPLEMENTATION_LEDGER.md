@@ -6,7 +6,8 @@ Last updated: 2026-12-02. This file is the persistent checkpoint.
 
 - Branch: `feat/v0.1.0-distributed-core`
 - Base: `b75129abc8dca97999e39469257dbf752256e330` (remote `main`, initial commit)
-- Implementation commit: recorded in the final completion report after the push
+- Implementation commit: `de867dcc28647405d4cf57e0a8de6910ff55cc07` (three commits on the branch)
+- Checkpoint head: this ledger commit; see the final completion report
 - Backend: llama.cpp `6122b566b0a93aac37d1c25f107333c39dd96b8a` (tag `b12249`), MIT
 - Rust toolchain: 1.90.0; Cargo.lock committed; native manifest records both
   binary SHA-256 values
@@ -24,7 +25,7 @@ Last updated: 2026-12-02. This file is the persistent checkpoint.
 | P1 CLI/planner/failure handling | PASS | 19 core tests including 2/3/4-node planning, shortages, overflow, context; `plan`/`status`/manual-mode refusal exercised |
 | P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Android linker, Bionic-only NEEDED; package SHA-256 `67f7bd88…` |
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
-| P3 CI green on implementation SHA | PENDING | `.github/workflows/ci.yml` rust/backend/android jobs; push and result pending at ledger write time |
+| P3 CI green on implementation SHA | BLOCKED | Workflow committed at `.github/workflows/ci.yml` and passes `actionlint` v1.7.7, but GitHub reports `total_count: 0` workflows and 0 runs for `de867dc…`; Actions is not registered/enabled for this repository. No `gh` client or token exists in this environment to change the setting. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
 
 ## Completed work
@@ -64,6 +65,9 @@ Last updated: 2026-12-02. This file is the persistent checkpoint.
 
 ## Known limitations
 
+- CI cannot run until Actions is enabled for the repository (Settings → Actions →
+  General → Allow all actions). The workflow is valid (`actionlint` exit 0) and
+  was pushed, but no workflow was ever registered.
 - No physical Android/Termux run; no multi-phone capacity or performance data.
 - RPC is unauthenticated, unencrypted and has a memory-safety advisory.
 - No fault tolerance, discovery, encryption, GPU offload or transparent shared
@@ -82,6 +86,10 @@ cargo build --release --locked --workspace
 ./scripts/test-distributed.sh
 ANDROID_NDK=/path/to/ndk ./scripts/build-android.sh
 ```
+
+After enabling GitHub Actions, push any commit (or re-run the workflow) and
+check the `ci` workflow on the branch. Do not mark P3 green until the three jobs
+pass on the implementation commit.
 
 For phones, follow `docs/termux.md` and record the P4 evidence separately. Do
 not mark P4 complete from host results.

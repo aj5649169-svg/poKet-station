@@ -42,6 +42,7 @@ greedy sampling.
 | `./scripts/build-backend.sh` | PASS: `ggml 0.29.0`, commit `6122b566b`, executor + `ggml-rpc-server` built, manifest written |
 | `./scripts/test-distributed.sh` | PASS (details below) |
 | `./scripts/build-android.sh` | PASS: cross-build, ELF inspection, package + SHA-256 |
+| `actionlint .github/workflows/ci.yml` | PASS: exit 0, no findings; CI registration is a separate repository setting |
 
 ### Single-device baseline
 
@@ -109,7 +110,7 @@ greedy sampling.
 | P1 CLI, planner, failure handling | **PASS** | `plan` 2/3/4-node tests, checked arithmetic, context/worker/manual-mode refusals, actionable errors, exit codes |
 | P2 Android ARM64 build + inspection | **PASS (build/inspection)** | NDK r27c cross-build, ELF checks, checksummed package, Termux guide |
 | P2 Termux/phone runtime | **NOT RUN** | No physical device or working Android runtime in this environment |
-| P3 configured CI green on implementation SHA | **PENDING / SEE LEDGER** | Workflows defined; CI result is recorded in the ledger after push |
+| P3 configured CI green on implementation SHA | **BLOCKED** | `.github/workflows/ci.yml` is committed and passes `actionlint` v1.7.7, but GitHub reports 0 registered workflows and 0 runs for the SHA: Actions is not enabled for the repository, and this environment has no `gh`/token to enable it |
 | P4 physical multi-phone, F16 capacity demonstration | **NOT RUN** | No phones available; scripts and guide are ready, no result is claimed |
 
 ## What these results do and do not prove
@@ -121,4 +122,5 @@ baseline byte-for-byte on this fixture.
 
 They do not prove pooled phone memory, phone performance, thermal behaviour,
 Wi-Fi reliability, Android process survival, a model whose capacity exceeds one
-phone, or that CI is green.
+phone, or that CI is green. At the time of writing, GitHub reports no registered
+workflow for the repository, so P3 is blocked rather than passed.
