@@ -14,7 +14,7 @@ commands. Nothing here is a physical-phone result.
   range. The fixed tag compiles with the existing executor unchanged.
 
 The host is a sandbox, not a phone or a benchmark machine. Timings below are
-functional evidence, not performance claims.
+functional and comparative observations, not performance claims.
 
 ## Fixtures
 
@@ -40,58 +40,95 @@ greedy sampling.
 |---|---|
 | `cargo fmt --all -- --check` | PASS, no diff |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS, no warnings |
-| `cargo test --workspace --locked` | PASS: 8 backend + 19 core = 27 passed, 0 failed |
+| `cargo test --workspace --locked` | PASS: 12 backend + 2 CLI + 23 core = 37 passed, 0 failed |
 | `cargo build --release --locked --workspace` | PASS |
 | `./scripts/build-backend.sh` | PASS: llama.cpp `b12658`, executor + `ggml-rpc-server`, manifest written |
-| `./scripts/test-distributed.sh` | PASS: F16 and F32, 2/3 workers, 3× benchmark, unreachable-worker failure |
-| `./scripts/build-android.sh` | PASS: `b12658` cross-build, ELF inspection, package + SHA-256 |
-| `actionlint .github/workflows/ci.yml` | PASS (re-run after workflow edits) |
-| GitHub Actions run [#2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063) | PASS on `0b36e25`: all three jobs; host evidence and ARM64 artifacts uploaded |
+| `./scripts/test-distributed.sh` | PASS: F16 and F32, 2/3/4 workers, 3× benchmark, unreachable-worker, malformed-GGUF and insufficient-memory failures |
+| `./scripts/build-android.sh` | PASS (Phase II native source): `b12658` cross-build, ELF inspection, package + SHA-256 |
+| `actionlint .github/workflows/ci.yml` | PASS |
+| GitHub Actions run [#2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063) | PASS on `0b36e25`: all three jobs |
+| GitHub Actions run [#4](https://github.com/aj5649169-svg/poKet-station/actions/runs/47185751886) | PASS on `7a89ae2`: Rust, Android and real-host jobs; fixed the backend toolchain-component failure |
 
-### F16 host results
+Phase II changes are covered by the local commands above. Their own CI run is
+pending until the Phase II commit is pushed.
 
-`pocketstation baseline` and `pocketstation run --spawn-workers 2/3`
+### Host distributed results
 
-- Baseline output SHA-256:
-  `c709af075bf7ac9ef12122c0b8a943f296797b67cdf93705503f5aee9f2558f8`.
-- Two-worker output identical; allocations 220,201 B and 104,858 B; each worker
-  logged 2 `GRAPH_COMPUTE`; verification `allocation_and_compute_verified`.
-- Three-worker output identical; allocations 146,801 / 146,801 / 31,457 B;
-  every worker logged 2 `GRAPH_COMPUTE`.
-- `benchmark --runs 3`: outputs identical; median TTFT 7.63 ms, median decode
-  258.94 tok/s (tiny random model; not meaningful for phones).
+Each row is one `pocketstation run --spawn-workers N` against the fixture.
+`alloc` is the backend's per-endpoint model-buffer allocation; `RSS` is the
+worker process resident set observed before termination. The requested split
+is `[1.0, ...]`; effective allocation is chosen by llama.cpp from free memory,
+so the two are not equal.
 
-### F32 host results
+| Precision | Workers | TTFT ms | Decode tok/s | Per-worker alloc bytes | Per-worker RSS bytes |
+|---|---:|---:|---:|---|---|
+| F16 | 2 | 4.80 | 519.25 | 220201, 104858 | 9,842,688; 11,739,136 |
+| F16 | 3 | 6.58 | 338.33 | 146801, 146801, 31457 | 10,133,504; 10,661,888; 11,423,744 |
+| F16 | 4 | 9.33 | 299.50 | 146801, 73400, 73400, 31457 | 10,416,128; 10,252,288; 9,883,648; 9,592,832 |
+| F32 | 2 | 4.15 | 606.43 | 440402, 209715 | 10,649,600; 10,641,408 |
+| F32 | 3 | 7.44 | 386.42 | 293601, 293601, 62915 | 11,419,648; 10,297,344; 10,866,688 |
+| F32 | 4 | 25.71 | 161.25 | 293601, 146801, 146801, 62915 | 10,493,952; 10,932,224; 10,735,616; 10,731,520 |
 
-`pocketstation baseline` and `pocketstation run --spawn-workers 2/3`
+Controller RSS observed in the same runs was 6.4-8.9 MiB. These RSS values
+include the RPC server runtime, not just weights; the backend allocation column
+is the model-buffer evidence. Four workers were slower than two on this 2-vCPU
+host. That is expected for a capacity-oriented design and is not evidence of
+scaling speedup. It also shows why distribution must not be marketed as faster
+inference.
 
-- F32 baseline output SHA-256 equals the F16 baseline on this fixture (the
-  greedy argmax path happens to agree for these random weights; this is not a
-  general precision-equivalence claim).
-- Two-worker output identical; allocations 440,402 B and 209,715 B; each worker
-  logged 2 `GRAPH_COMPUTE`; verification `allocation_and_compute_verified`.
-- Three-worker output identical; allocations 293,601 / 293,601 / 62,915 B;
-  every worker logged 2 `GRAPH_COMPUTE`.
-- `benchmark --runs 3`: outputs identical; median TTFT 10.37 ms, median decode
-  256.00 tok/s.
+All 2/3/4-worker rows produced output identical to the single-device baseline
+(`c709af075bf7ac9ef12122c0b8a943f296797b67cdf93705503f5aee9f2558f8`), and
+every worker logged at least two `GRAPH_COMPUTE` commands.
 
-The model report identifies the files as `Mixed` (F16 fixture with F32 norm
-tensors) and `F32`, derived from GGUF tensor types rather than a CLI flag.
+### Repeated-run benchmarks
+
+`pocketstation benchmark --runs 3 --spawn-workers 2`, same prompt/context:
+
+| Precision | Median TTFT ms | Median decode tok/s | Outputs identical |
+|---|---:|---:|---|
+| F16 | 4.62 | 546.06 | yes |
+| F32 | 14.90 | 107.53 | yes |
+
+These are tiny-random-model observations. They vary substantially with host
+load and are not phone or model-quality benchmarks.
+
+### Metric correction
+
+`decode_tokens_per_second` previously divided all generated tokens by the
+post-TTFT interval, counting the first token a second time. It now divides
+`output_tokens - 1` by that interval. Recomputing the earlier raw F16 runs with
+the corrected formula gives a median of 107.7 tok/s instead of the recorded
+123.1 tok/s (about 12.5% lower). This is a reporting correction, not a
+regression in inference.
 
 ### Lifecycle and failure tests
 
 | Scenario | Observed behaviour |
 |---|---|
-| Ctrl+C cancellation | Unit test starts a fake executor, sets the cancellation flag, and asserts `Cancelled` in under 3 s; the child is killed and pipes drained |
-| Spawned worker loss | Unit test supplies a nonexistent worker PID; executor aborts with `WorkerLost` in under 3 s |
-| Worker exits mid-run | Spawned PIDs are checked during the executor poll loop; a zombie/exited worker aborts the request before a report is emitted |
+| Ctrl+C cancellation | Unit test starts a fake executor, sets the cancellation flag, and asserts `Cancelled` in under 3 s; the child is killed and both pipes are drained |
+| Executor timeout | Unit test with a 200 ms timeout returns `Timeout` in under 3 s, kills the child and joins both reader threads |
+| Spawned worker loss | Unit test kills a live worker process; executor aborts with `WorkerLost` in under 3 s |
+| Recycled PID | Unit test gives a live PID a wrong `/proc/<pid>/stat` start time; liveness rejects it |
 | Unreachable manual workers | `scripts/test-distributed.sh` invokes two closed ports; command exits non-zero and emits no success report |
+| Malformed GGUF | Truncated 128-byte fixture is rejected before backend launch; no output report |
+| Insufficient worker memory | `plan` with two 1 MiB workers exits non-zero |
 | Context 512 on a 128-context fixture | exit 3, `context 512 is outside 1..=128 for this model` |
 | Manual workers without `--allow-unverified-compute` | exit 2, refuses rather than claiming remote compute |
 | Non-loopback bind without `--allow-trusted-lan` | exit 2, refuses |
 | Backend manifest missing/hash mismatch | exit 4 with rebuild instructions |
 | Executor pin mismatch | `POCKETSTATION_METRIC` pin is compared with the controller constant; mismatch is an evidence error |
-| Plan with too little memory / too many workers | `PlanError` unit tests cover aggregate shortage, zero eligible memory, overflow, context overflow, 2/3/4 nodes |
+| Duplicate GGUF metadata key / tensor name | parser rejects; no silent last-write-wins |
+| Unaligned tensor offset | parser rejects with the tensor name, offset and alignment |
+| Plan with too little memory / too many workers | `PlanError` tests cover aggregate shortage, zero eligible memory, overflow, context overflow, 2/3/4 nodes |
+
+### GGUF validation changes
+
+The parser now rejects duplicate metadata keys, duplicate tensor names,
+unaligned tensor data offsets and a non-integer `general.alignment`. It no
+longer preallocates a declared array's full capacity before reading, so a
+malformed count cannot force a large allocation by itself. Tensor payload
+lengths remain derived from the next aligned descriptor offset, which is
+conservative (it includes padding).
 
 ### Android ARM64 artifact
 
@@ -101,18 +138,22 @@ tensors) and `F32`, derived from GGUF tensor types rather than a CLI flag.
 - Dynamic dependencies: only `libm.so`, `libdl.so`, `libc.so` (Bionic system
   libraries). No `libc.so.6`, `libpthread.so.0`, `libgcc_s` or glibc linkage.
 - `libc++_shared.so` is not needed and is not packaged.
-- Package: `dist/pocketstation-android-arm64.tar.gz`, 18 MiB, SHA-256
-  `7450a9f68b4f80b563c433cb17e87812bad1388720dab9484ab073b9e76989d6`.
+- Package rebuilt after the Phase II executor hardening:
+  `dist/pocketstation-android-arm64.tar.gz`, SHA-256
+  `4fe9f99976dd84b620a88d72960e6757a45a7e8569514ee83fe82b85c1ddcd92`.
   It contains `bin/pocketstation`, `bin/pocketstation-exec`,
   `bin/ggml-rpc-server`, `backend-manifest.json`, `share/phone-demo.sh`,
   licenses and the Termux guide. The CLI verifies both bundled binaries and
   finds them by default after extraction.
-- **Not run on a phone.** No Termux runtime or physical-device result is claimed.
+- The artifact was rebuilt and ELF-inspected after the Phase II native executor
+  hardening. No phone runtime claim is made.
 
 ### Security verification
 
 - `b12658` contains the CVE-2026-137567 `copy_tensor()` region check and the
   CVE-2026-34159 `buffer=0` rejection in `graph_compute()`.
+- `b12658` performs a mandatory `RPC_CMD_HELLO` protocol/transport handshake
+  before other commands; this checks compatibility, not identity.
 - The RPC channel remains unauthenticated and unencrypted. Loopback remains the
   default; non-loopback use needs `--allow-trusted-lan`.
 - `docs/security.md` documents an SSH tunnel that keeps the RPC listener on the
@@ -122,21 +163,22 @@ tensors) and `F32`, derived from GGUF tensor types rather than a CLI flag.
 
 | Gate | Status | Evidence |
 |---|---|---|
-| P0 real host distributed inference | **PASS** | One model, 2 workers, nonzero allocations, `GRAPH_COMPUTE` on both, F16 and F32 output equal to their baselines (`scripts/test-distributed.sh`) |
-| P1 CLI, planner, failure handling | **PASS** | `plan` 2/3/4-node tests, checked arithmetic, context/worker/manual-mode refusals, cancellation/worker-loss tests, actionable errors and exit codes |
-| P2 Android ARM64 build + inspection | **PASS (build/inspection)** | NDK r27c cross-build, ELF checks, checksummed package, Termux guide and phone helper |
+| P0 real host distributed inference | **PASS** | One model, 2/3/4 workers, nonzero allocations, `GRAPH_COMPUTE` on every worker, F16 and F32 output equal to their baselines |
+| P1 CLI, planner, failure handling | **PASS** | `plan` 2/3/4-node tests, checked arithmetic, context/worker/manual-mode refusals, cancellation/timeout/worker-loss/PID-reuse tests, malformed GGUF, actionable errors and exit codes |
+| P2 Android ARM64 build + inspection | **PASS (build/inspection)** | NDK r27c cross-build after the Phase II executor changes, ELF checks, checksummed package, Termux guide and phone helper |
 | P2 Termux/phone runtime | **NOT RUN** | No physical device or working Android runtime in this environment |
-| P3 configured CI green on implementation SHA | **PASS on `0b36e25`; current checkpoint run pending** | Run #2 passed all three jobs and uploaded both artifacts on the pre-upgrade implementation commit. A new run must pass for the final checkpoint commit. |
+| P3 configured CI green on implementation SHA | **PASS on Phase I checkpoint `7a89ae2`** | Run #4 passed all three jobs. Phase II needs its own run. |
 | P4 physical multi-phone, F16 capacity demonstration | **NOT RUN** | No phones available; scripts and guide are ready, no result is claimed |
 
 ## What these results do and do not prove
 
 They prove that the pinned `b12658` llama.cpp RPC path executes one model across
-two and three real worker processes for F16 and F32, that each worker allocates
-model data and receives compute commands, that repeated runs are deterministic,
-and that cancellation and worker loss abort rather than fabricate output.
+two, three and four real worker processes for F16 and F32, that each worker
+allocates model data and receives compute commands, that repeated runs are
+deterministic, and that cancellation, timeout, worker loss and malformed input
+abort rather than fabricate output.
 
 They do not prove pooled phone memory, phone performance, thermal behaviour,
 Wi-Fi reliability, Android process survival, a model whose capacity exceeds one
-phone, SSH tunnel behaviour on Termux hardware, or that the final checkpoint is
-green in CI.
+phone, SSH tunnel behaviour on Termux hardware, or that the Phase II checkpoint
+is green in CI. No alternative backend was benchmarked here.

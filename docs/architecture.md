@@ -94,7 +94,8 @@ and reported per endpoint. Missing metrics are reported as unknown.
    llama.cpp pin `03813c56e…`, executor and RPC-server SHA-256.
 2. It parses GGUF metadata with bounded reads and validates the context.
 3. In host mode it spawns `ggml-rpc-server` processes on loopback with
-   `GGML_RPC_DEBUG=2`, waits for TCP readiness, and records their PIDs.
+   `GGML_RPC_DEBUG=2`, waits for TCP readiness, and records each worker's PID
+   and `/proc/<pid>/stat` start time.
 4. `pocketstation-exec` calls `ggml_backend_rpc_add_server` for each endpoint.
    The upstream RPC HELLO handshake rejects incompatible major protocol
    versions; an unreachable or incompatible worker makes the executor exit
@@ -108,12 +109,13 @@ and reported per endpoint. Missing metrics are reported as unknown.
    via a best-effort parent-death signal.
 
 A worker failure produces an executor error and a nonzero exit. Spawned worker
-PIDs are monitored during inference; if one exits or becomes a zombie, the
-executor is killed rather than waiting for a confusing RPC error. Executor pipes
-are bounded to 16 MiB per stream. There is no silent local fallback: a
-distributed run requires at least two endpoints with nonzero reported allocation;
-a spawned-worker run additionally requires every worker to have received
-`GRAPH_COMPUTE`.
+identities, not bare PIDs, are monitored during inference; if a worker exits,
+becomes a zombie or its start time changes (PID reuse), the executor is killed
+rather than waiting for a confusing RPC error. Executor pipes are bounded to
+16 MiB per stream, and timeout/error paths stop the child and join both reader
+threads. There is no silent local fallback: a distributed run requires at least
+two endpoints with nonzero reported allocation; a spawned-worker run additionally
+requires every worker to have received `GRAPH_COMPUTE`.
 
 ## Evidence and metrics
 
@@ -123,8 +125,11 @@ a spawned-worker run additionally requires every worker to have received
 | Layer assignments | llama.cpp loader log | Effective placement evidence; endpoint attribution is ambiguous for `RPC0` labels |
 | `GRAPH_COMPUTE` count | `GGML_RPC_DEBUG=2` worker log | The worker received graph compute commands |
 | Worker CPU ticks | `/proc/<pid>/stat` | Supplementary compute evidence; clock resolution can show 0 ms for tiny work |
+| Worker RSS | `/proc/<pid>/status` before termination | Process resident memory, not model-buffer allocation |
+| Controller RSS | `/proc/self/status` | Controller process resident memory |
+| Requested tensor split | CLI request | Requested weights; effective placement is the allocation column |
 | TTFT | executor `ggml_time_us` | Prompt processing through first sampled token |
-| Decode rate | executor timings | Generated tokens divided by remaining wall time |
+| Decode rate | executor timings | `output_tokens - 1` divided by post-TTFT wall time |
 | Prompt/output | byte counts and SHA-256 | Reports never store prompt text |
 | Model | GGUF descriptors + SHA-256 | Exact file identity |
 
@@ -139,7 +144,7 @@ The stable boundary for a future app integration is the process adapter:
 
 ```text
 InferenceRequest { model, prompt, ctx, max_tokens, threads, endpoints,
-                   tensor_split, timeout, baseline, worker_pids, cancel }
+                   tensor_split, timeout, baseline, worker_identities, cancel }
 ExecutorOutput   { stdout bytes, stderr, metrics, devices, evidence, duration }
 ```
 

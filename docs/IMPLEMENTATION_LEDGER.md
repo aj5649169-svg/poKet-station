@@ -6,83 +6,116 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 
 - Branch: `feat/v0.1.0-distributed-core`
 - Base: `b75129abc8dca97999e39469257dbf752256e330` (remote `main`, initial commit)
-- Previous green implementation commit: `0b36e25af13ee8841bf2b2c9107641eb9d63a973`
-- Current checkpoint: the commit containing this ledger update; see the final
-  completion report for the exact SHA and CI run
+- Phase I green commit: `7a89ae20fad5df823be8c8511dce1651d6faa57b`
+- Phase I CI: run
+  [#4](https://github.com/aj5649169-svg/poKet-station/actions/runs/47185751886),
+  all three jobs passed on `7a89ae2`.
+- Phase II checkpoint: the commit containing this ledger update. Its CI run is
+  pending until push; do not mark it green before that run passes.
 - Backend: llama.cpp `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (tag `b12658`),
-  MIT. Upgraded from `b12249`, which is inside the CVE-2026-137567 affected
-  range. The fixed tag builds with the existing executor unchanged.
-- Rust toolchain: 1.90.0; Cargo.lock committed; native manifest records both
-  binary SHA-256 values
+  MIT. The pin is outside the CVE-2026-137567 affected range.
+- Rust toolchain: 1.90.0; `Cargo.lock` committed; native manifest records both
+  binary SHA-256 values.
 - Skills applied: repository `.agents/skills/distributed-inference`,
   `rust-ffi`, `network-security`, `android-arm64`, `verification`; enabled
   Freebuff `verification-before-completion`, `test-driven-development`,
   `requesting-code-review` (code-review agent unavailable; direct diff review
-  performed), and `cmake`
+  performed), `cmake`, and `systematic-debugging` for the CI failure.
 
 ## Gate status
 
 | Gate | Status | Evidence |
 |---|---|---|
-| P0 real host distributed inference | PASS | F16 and F32: 2 workers with nonzero allocations and 2 `GRAPH_COMPUTE` each; outputs equal their baselines; 3-worker runs and 3x benchmarks also pass (`docs/verification.md`) |
-| P1 CLI/planner/failure handling | PASS | 19 core tests including 2/3/4-node planning, shortages, overflow and context; cancellation and worker-exit abort tests; unreachable-worker failure path; explicit pin/schema checks |
-| P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Android linker, Bionic-only NEEDED; package SHA-256 `7450a9f68b4f80b563c433cb17e87812bad1388720dab9484ab073b9e76989d6`; includes manifest, phone helper and default package-root discovery |
+| P0 real host distributed inference | PASS | F16 and F32: 2/3/4 workers with nonzero allocations and >=2 `GRAPH_COMPUTE` each; output equals baseline; see `docs/verification.md` |
+| P1 CLI/planner/failure handling | PASS | 23 core tests (2/3/4-node planning, shortages, overflow, context, duplicate/unaligned GGUF) and 12 backend tests (cancellation, timeout, worker loss, PID reuse, bounded pipes) |
+| P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED; rebuilt after native hardening, package SHA-256 `4fe9f99...` |
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
-| P3 CI green on implementation SHA | PASS on `0b36e25`; current checkpoint pending | Run `46939388063` (run #2) passed Rust, host inference and Android jobs and uploaded both artifacts. The current commit needs its own run. |
+| P3 CI green on implementation SHA | PASS on Phase I `7a89ae2` | Run #4, Rust + Android + real-host jobs all green. Phase II run pending. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
 
-## Completed work
+## Phase I completion fix
 
-1. Extracted the starter kit and installed its instructions, skills, MIT
-   template, README and ledger; adapted LICENSE with the verified repository
-   owner identity (`Anuj`, github.com/aj5649169-svg).
-2. Audited upstream sources and recorded exact revisions in ADR 0001.
-3. Implemented the Rust workspace: strict GGUF parser, endpoint validation,
-   checked memory planner, llama.cpp log evidence parser, process adapter,
-   executor runner, CLI (`worker`, `status`, `plan`, `baseline`, `run`,
-   `benchmark`).
-4. Implemented the native executor using unmodified upstream `llama`/`ggml-rpc`,
-   with static linking, no OpenMP dependency, Android rpath and machine-readable
-   metrics.
-5. Implemented the deterministic F16 and F32 synthetic GGUF fixtures.
-6. Implemented reproducible scripts: fetch, backend build/manifest, fixtures,
-   F16/F32 distributed tests, worker-loss failure check, Android build/package,
-   phone controller helper.
-7. Implemented CI workflows for Rust quality, real F16/F32 host inference and
-   Android ARM64 build/inspection.
-8. Wrote architecture, ADR, security, Termux and verification documents.
-9. Fixed Android package discovery: default backend roots now prefer the
-   package root containing the manifest, and the package bundles the manifest.
-10. Upgraded llama.cpp from vulnerable `b12249` to fixed `b12658`; verified
-    byte-identical distributed output and rebuilt the Android package.
-11. Added Ctrl+C cancellation, spawned-worker PID monitoring, bounded 16 MiB
-    executor pipe capture, executor metric schema/pin validation and explicit
-    failure on worker loss.
-12. Added repeated 3x benchmark checks for both precisions and an
-    unreachable-worker negative test.
+The Phase I commit initially failed CI run #3 in the backend job's "Build
+controller" step. The log showed rustup, not Cargo, failing:
+
+```
+error: failed to install component: 'rustfmt-preview-x86_64-unknown-linux-gnu',
+detected conflict: 'bin/cargo-fmt'
+```
+
+Root cause: the backend and Android jobs installed the pinned toolchain with
+`--profile minimal` and no components, while `rust-toolchain.toml` requests
+`rustfmt` and `clippy`. The first `cargo` invocation made the rustup proxy try
+to add the missing components on a runner where `cargo-fmt` already existed.
+Fix: install `--component rustfmt,clippy` in every job. Run #4 passed all three
+jobs.
+
+## Phase II work completed
+
+1. Re-audited the Rust control plane, native executor, scripts and CI against
+   the actual source rather than the previous summary.
+2. Corrected `decode_tokens_per_second`: TTFT already covers the first token, so
+   the decode interval now uses `output_tokens - 1`. Recomputing the earlier F16
+   raw runs gives 107.7 tok/s instead of the previously reported 123.1 tok/s.
+3. Hardened executor lifecycle: timeout and `try_wait` errors now stop the child
+   and join both reader threads; missing pipe handles stop the child instead of
+   leaking it. Added a timeout regression test.
+4. Added worker identity `{pid, /proc/<pid>/stat starttime}`. Liveness rejects a
+   recycled PID. Added a regression test.
+5. Hardened GGUF parsing: reject duplicate metadata keys, duplicate tensor
+   names, unaligned tensor offsets and non-integer `general.alignment`; avoid
+   preallocating a declared array's entire capacity before reading. Added four
+   regression tests.
+6. Hardened the native executor: check `llama_batch_ext_init`, every
+   `llama_batch_ext_add_token` index and output-logits call, reject zero
+   `--tensor-split` values, and return `EXIT_EVAL` on token conversion or output
+   write failure instead of emitting a partial success metric.
+7. Extended reports with `requested_tensor_split`, controller RSS and per-worker
+   RSS, while keeping backend allocation as the placement evidence. Worker RSS
+   is captured before termination.
+8. Extended the real-host integration script to 2/3/4 workers for F16 and F32,
+   requiring allocation, `GRAPH_COMPUTE`, RSS, controller RSS, identical output
+   and requested-split length. Added malformed-GGUF and insufficient-memory
+   integration checks.
+9. Researched and recorded exact upstream revisions, licenses, source paths and
+   tradeoffs in `docs/research.md`. No alternative engine was adopted or copied.
 
 ## Verified findings
 
-- llama.cpp `b12658` RPC server exposes CPU devices; two servers can hold one
-  model with contiguous layer split and compute graph work.
-- Distributed output equals single-device output byte-for-byte for both F16 and
-  F32 fixtures.
-- `b12658` contains the CVE-2026-137567 `copy_tensor()` region check and the
-  CVE-2026-34159 `graph_compute()` `buffer=0` rejection. The RPC channel remains
-  unauthenticated and unencrypted.
-- The prior pin `b12249` was within CVE-2026-137567's affected range
-  (`b11450`..`b12657`, fixed `b12658`). Upgrading was necessary, not optional.
-- OpenMP caused a host `libgomp` abort under gVisor; `GGML_OPENMP=OFF` is used
-  and ggml's own thread pool is used instead.
+- llama.cpp `b12658` exposes a remote CPU device through `ggml-rpc-server`,
+  splits contiguous layers by device free memory, and performs a mandatory
+  HELLO protocol/transport handshake. It has no authentication or encryption.
+- Effective placement differs from the requested equal split. On this host, two
+  F16 workers received 220,201 and 104,858 bytes (2:1 layers); four received
+  146,801 / 73,400 / 73,400 / 31,457 bytes. Reports now show both the request
+  and the observed allocation.
+- More workers did not improve latency on the 2-vCPU host: F16 TTFT was 4.80 ms
+  with 2 workers, 6.58 ms with 3 and 9.33 ms with 4. F32 was 4.15 / 7.44 /
+  25.71 ms. Distribution is a capacity mechanism here, not a speedup.
+- Observed controller RSS was 6.4-8.9 MiB; worker RSS was about 9.6-11.7 MiB.
+  These are process observations, not phone or pooled-memory measurements.
+- F16 and F32 distributed outputs remain byte-identical to their single-device
+  baselines and across 3 repeated runs.
+- The prior `b12249` pin was inside CVE-2026-137567's affected range
+  (`b11450`..`b12657`, fixed `b12658`); the upgrade remains required.
+- OpenMP caused a host `libgomp` abort under gVisor; `GGML_OPENMP=OFF` remains
+  in use.
 - Upstream device labels are both `RPC0`, one per server; per-endpoint
   allocation lines are the reliable worker identity, not layer-label counts.
 - F16 norm tensors caused an unsupported F32xF16 binary op; F32 norm tensors
-  match the upstream F16 GGUF convention and fixed the fixture.
-- The Android CLI initially looked for `native/build` inside the package; default
-  discovery now prefers the executable's package root and requires the manifest.
-- A fake-executor cancellation test exposed that killing a shell without `exec`
-  leaves its child holding the pipes; the test script uses `exec`, matching the
-  real single-binary executor.
+  match the upstream F16 GGUF convention.
+
+## Upstream research record
+
+Exact revisions and license findings are in `docs/research.md`:
+
+- llama.cpp `03813c56e` (MIT, selected)
+- Distributed Llama `56b665c9b` (MIT, custom tensor-parallel engine, not adopted)
+- Prima.cpp `288df6a2c` (MIT, pipelined-ring/mmap scheduler, not adopted)
+- DistAI `b1c171094` (MIT, Android RPC + mDNS/weighted planner, not adopted)
+- LlamaNode `1f763b55b` (no license file, not reused)
+- Cakess `qheisenberg4/cakess` is a stale fork of `evilsocket/cake` with
+  `NOASSERTION` license, not independent research code and not reused.
 
 ## Known limitations
 
@@ -90,19 +123,27 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 - RPC is unauthenticated and unencrypted. The fixed pin removes known
   memory-corruption bugs, not the trust requirement. SSH tunneling is documented
   but not exercised on phone hardware.
-- No fault tolerance, replay, discovery, encryption, GPU offload or transparent
-  shared RAM. Worker loss aborts; it does not retry.
+- No fault tolerance or replay: worker loss aborts the request. Manual remote
+  workers still require `--allow-unverified-compute` because their logs are not
+  available to the controller.
+- The planner still uses a uniform per-layer weight estimate and is explicitly a
+  request, not proof of placement. It does not model embedding/output tensors
+  separately.
 - Host tests are multiprocess on one kernel and share physical RAM.
 - RPC protocol version is checked by upstream HELLO during executor startup, not
   by `pocketstation status`; remote pin identity is not cryptographically proven.
 - The synthetic fixtures are not language models; their output is arbitrary bytes.
-- The final checkpoint's CI run is pending until after push.
+- The Phase II checkpoint's CI run is pending. The Android package was rebuilt
+  locally and ELF-inspected; it has not been run on a phone.
 
 ## Next commands
 
 ```bash
 ./scripts/fetch-llama.sh
 ./scripts/build-backend.sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 cargo build --release --locked --workspace
 ./scripts/gen-fixture.sh --precision f16
 ./scripts/gen-fixture.sh --precision f32
@@ -110,9 +151,9 @@ cargo build --release --locked --workspace
 ANDROID_NDK=/path/to/ndk ./scripts/build-android.sh
 ```
 
-After pushing, check the `ci` workflow on the branch and record the run ID and
-artifact results. Do not mark the current checkpoint green until all three jobs
-pass on its commit.
+After pushing, check the `ci` workflow on the Phase II commit and record the run
+ID, artifact results and Android package hash. Do not mark the checkpoint green
+until all three jobs pass on that commit.
 
 For phones, follow `docs/termux.md` and `docs/security.md`. Mark P4 only after
 actual hardware evidence; do not infer it from host results.

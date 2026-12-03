@@ -43,6 +43,33 @@ pub fn process_cpu_ticks(pid: u32) -> Option<u64> {
     utime.checked_add(stime)
 }
 
+/// Kernel start time of a process in clock ticks since boot.
+///
+/// Combined with the PID this distinguishes a live worker from an unrelated
+/// process that later reused the same PID.
+pub fn process_start_ticks(pid: u32) -> Option<u64> {
+    let text =
+        std::fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
+    let close = text.rfind(')')?;
+    let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    // starttime is field 22 overall, index 19 after the comm field.
+    fields.get(19)?.parse::<u64>().ok()
+}
+
+/// Resident set size from procfs, a point-in-time observation.
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
+    let text =
+        std::fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("status")).ok()?;
+    let kib = text
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
 pub fn ticks_to_millis(ticks: u64) -> u64 {
     ticks.saturating_mul(1000) / CLOCK_TICKS_PER_SECOND
 }
@@ -55,6 +82,20 @@ mod tests {
     fn parses_own_cpu_time() {
         let ticks = process_cpu_ticks(std::process::id());
         assert!(ticks.is_some(), "procfs stat should be readable on Linux");
+    }
+
+    #[test]
+    fn reads_own_resident_memory() {
+        assert!(process_rss_bytes(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn reads_own_start_time() {
+        let ticks = process_start_ticks(std::process::id());
+        assert!(
+            ticks.is_some(),
+            "procfs starttime should be readable on Linux"
+        );
     }
 
     #[test]

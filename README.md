@@ -20,14 +20,15 @@ service or LittleBit Chat integration.
 | P1: Rust CLI, checked planner, explicit failure handling | **PASS** |
 | P2: Android ARM64 cross-build, ELF inspection, checksummed package | **PASS (build/inspection)** |
 | P2: Termux/physical-phone runtime | **NOT RUN** |
-| P3: CI green on the implementation commit | **PASS** — [run #2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063), all three jobs and both artifacts |
+| P3: CI green on the implementation commit | **PASS** — [run #4](https://github.com/aj5649169-svg/poKet-station/actions/runs/47185751886), all three jobs and both artifacts |
 | P4: physical multi-phone, F16 capacity demonstration | **NOT RUN** |
 
 Headline host result: a 4-block synthetic fixture produced **byte-identical
 output** on one CPU and on two RPC workers, for both **F16 and F32**. Each
-worker reported nonzero model allocation and logged `GRAPH_COMPUTE`; three-worker
-runs and 3× repeated runs also passed. These are functional results on a sandbox
-host, not phone benchmarks.
+worker reported nonzero model allocation and logged `GRAPH_COMPUTE`; three- and
+four-worker runs and 3× repeated runs also passed. More workers were slower on
+the 2-vCPU host; distribution is a capacity mechanism here, not a speedup. These
+are functional results on a sandbox host, not phone benchmarks.
 
 Details, exact hashes and commands: [`docs/verification.md`](docs/verification.md).
 
@@ -121,12 +122,12 @@ Run the integration test:
 ./scripts/test-distributed.sh
 ```
 
-It fails unless at least two workers report allocation, every spawned worker
-logs `GRAPH_COMPUTE`, and distributed output equals the baseline byte-for-byte.
-It runs two- and three-worker sessions plus a 3× repeated benchmark for both the
-F16 and F32 fixtures, then checks that an unreachable worker fails instead of
-producing a report. Host workers share physical RAM; this is labelled
-`multiprocess_host`, not pooled phone memory.
+It fails unless every spawned worker reports allocation and `GRAPH_COMPUTE`,
+and distributed output equals the baseline byte-for-byte. It runs two-, three-
+and four-worker sessions plus a 3× repeated benchmark for both the F16 and F32
+fixtures, then checks that unreachable workers, a truncated GGUF and an
+insufficient-memory plan fail instead of producing a report. Host workers share
+physical RAM; this is labelled `multiprocess_host`, not pooled phone memory.
 
 ## Commands
 
@@ -210,7 +211,7 @@ docs/                          architecture, ADR, security, Termux, verification
 
 CI has independent Rust quality, F16/F32 host inference and Android ARM64 jobs:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). [Run
-#2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063)
+#4](https://github.com/aj5649169-svg/poKet-station/actions/runs/47185751886)
 passed all three jobs and uploaded `pocketstation-host-evidence` and
 `pocketstation-android-arm64`. CI does not replace a phone test.
 
@@ -221,5 +222,6 @@ Original Pocket Station code: MIT, copyright 2026 Anuj
 pinned, unmodified upstream. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 Research inputs: llama.cpp, Distributed Llama, Prima.cpp, DistAi,
-llama-cpp-android-node and cakess; exact revisions and the selection rationale
-are in the ADR. No third-party model weights are included.
+llama-cpp-android-node and cakess; exact revisions, licenses and the selection
+rationale are in [`docs/research.md`](docs/research.md) and the ADR. No
+third-party model weights are included.

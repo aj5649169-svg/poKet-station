@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use pocketstation_core::Endpoint;
 
+use crate::executor::WorkerIdentity;
 use crate::hostinfo;
 use crate::paths::{BackendError, BackendPaths};
 
@@ -18,6 +19,7 @@ pub struct SpawnedWorker {
     pub endpoint: Endpoint,
     pub log_path: PathBuf,
     pub pid: u32,
+    start_ticks: Option<u64>,
     child: Option<Child>,
 }
 
@@ -28,6 +30,13 @@ impl SpawnedWorker {
 
     pub fn cpu_ticks(&self) -> Option<u64> {
         hostinfo::process_cpu_ticks(self.pid)
+    }
+
+    pub fn identity(&self) -> WorkerIdentity {
+        WorkerIdentity {
+            pid: self.pid,
+            start_ticks: self.start_ticks,
+        }
     }
 
     pub fn terminate(&mut self) {
@@ -140,6 +149,7 @@ pub fn spawn_worker(
         BackendError::Spawn(format!("{}: {error}", backend.rpc_server.display()))
     })?;
     let pid = child.id();
+    let start_ticks = hostinfo::process_start_ticks(pid);
 
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
@@ -161,6 +171,7 @@ pub fn spawn_worker(
                     endpoint: endpoint.clone(),
                     log_path,
                     pid,
+                    start_ticks,
                     child: Some(child),
                 });
             }

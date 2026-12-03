@@ -118,7 +118,7 @@ bool parse_args(int argc, char ** argv, Args & args) {
                 const std::string part = text.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
                 char * end = nullptr;
                 const float parsed = std::strtof(part.c_str(), &end);
-                if (end == part.c_str() || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0f) {
+                if (end == part.c_str() || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0f) {
                     std::fprintf(stderr, "pocketstation-exec: invalid --tensor-split value %s\n", part.c_str());
                     return false;
                 }
@@ -153,14 +153,20 @@ bool parse_args(int argc, char ** argv, Args & args) {
     return true;
 }
 
-void batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens, int32_t n_tokens, llama_pos pos_0) {
+bool batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens, int32_t n_tokens, llama_pos pos_0) {
+    if (batch == nullptr || n_tokens <= 0) {
+        return false;
+    }
     llama_batch_ext_clear(batch);
     for (int32_t i = 0; i < n_tokens; ++i) {
         const int32_t index = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        if (index < 0) {
+            return false;
+        }
         const llama_pos pos = pos_0 + i;
         llama_batch_ext_set_pos(batch, index, &pos);
     }
-    llama_batch_ext_set_output_logits(batch, n_tokens - 1, true);
+    return llama_batch_ext_set_output_logits(batch, n_tokens - 1, true);
 }
 
 void report_device(int index, ggml_backend_dev_t device) {
@@ -295,7 +301,17 @@ int main(int argc, char ** argv) {
     llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
 
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
-    batch_set_tokens(batch, prompt_tokens.data(), n_prompt, 0);
+    if (batch == nullptr || !batch_set_tokens(batch, prompt_tokens.data(), n_prompt, 0)) {
+        std::fprintf(stderr, "pocketstation-exec: failed to build the prompt batch\n");
+        if (batch != nullptr) {
+            llama_batch_ext_free(batch);
+        }
+        llama_sampler_free(sampler);
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+        return EXIT_EVAL;
+    }
     int32_t n_tokens = n_prompt;
     int32_t n_pos = 0;
 
@@ -313,7 +329,15 @@ int main(int argc, char ** argv) {
         if (decoder_start == LLAMA_TOKEN_NULL) {
             decoder_start = llama_vocab_bos(vocab);
         }
-        batch_set_tokens(batch, &decoder_start, 1, 0);
+        if (!batch_set_tokens(batch, &decoder_start, 1, 0)) {
+            std::fprintf(stderr, "pocketstation-exec: failed to build the decoder batch\n");
+            llama_batch_ext_free(batch);
+            llama_sampler_free(sampler);
+            llama_free(ctx);
+            llama_model_free(model);
+            llama_backend_free();
+            return EXIT_EVAL;
+        }
         n_tokens = 1;
     }
 
@@ -344,15 +368,36 @@ int main(int argc, char ** argv) {
         const int length = llama_token_to_piece(vocab, token, buffer, sizeof(buffer), 0, true);
         if (length < 0) {
             std::fprintf(stderr, "pocketstation-exec: failed to convert token\n");
-            break;
+            llama_batch_ext_free(batch);
+            llama_sampler_free(sampler);
+            llama_free(ctx);
+            llama_model_free(model);
+            llama_backend_free();
+            return EXIT_EVAL;
         }
-        std::fwrite(buffer, 1, static_cast<size_t>(length), stdout);
+        if (std::fwrite(buffer, 1, static_cast<size_t>(length), stdout) != static_cast<size_t>(length)) {
+            std::fprintf(stderr, "pocketstation-exec: failed to write output token\n");
+            llama_batch_ext_free(batch);
+            llama_sampler_free(sampler);
+            llama_free(ctx);
+            llama_model_free(model);
+            llama_backend_free();
+            return EXIT_EVAL;
+        }
         std::fflush(stdout);
         decoded += 1;
         if (decoded >= args.max_tokens) {
             break;
         }
-        batch_set_tokens(batch, &token, 1, n_pos);
+        if (!batch_set_tokens(batch, &token, 1, n_pos)) {
+            std::fprintf(stderr, "pocketstation-exec: failed to build the decode batch\n");
+            llama_batch_ext_free(batch);
+            llama_sampler_free(sampler);
+            llama_free(ctx);
+            llama_model_free(model);
+            llama_backend_free();
+            return EXIT_EVAL;
+        }
         n_tokens = 1;
     }
     const int64_t total_us = ggml_time_us() - start_us;

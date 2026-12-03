@@ -62,10 +62,10 @@ the pinned server as hardened or authenticated.
 - **Bounded pipe capture**: executor stdout/stderr are drained but retained only
   up to 16 MiB per stream; crossing the limit fails the run rather than growing
   controller memory without bound.
-- **Worker-loss detection**: spawned worker PIDs are checked during inference;
-  if one exits or becomes a zombie, the executor is killed and the run fails
-  with `worker process <pid> exited during inference`. No partial output is
-  reported as success.
+- **Worker-loss detection**: spawned worker identities (PID plus procfs start
+  time) are checked during inference; if one exits, becomes a zombie or the PID
+  is reused, the executor is killed and the run fails with `worker process <pid>
+  exited during inference`. No partial output is reported as success.
 - **Cancellation**: Ctrl+C sets a cancellation flag checked by the executor
   poll loop; the executor is killed, pipes are drained, and spawned workers are
   terminated. A second Ctrl+C still terminates the process.

@@ -46,6 +46,11 @@ run_precision() {
         --spawn-workers 3 --base-port "$((port + 30))" --json \
         > "${EVIDENCE}/three-${precision}.json"
 
+    "${BIN}" run --model "${model}" --prompt "${PROMPT}" \
+        --ctx "${CTX}" --max-tokens "${TOKENS}" \
+        --spawn-workers 4 --base-port "$((port + 50))" --json \
+        > "${EVIDENCE}/four-${precision}.json"
+
     "${BIN}" benchmark --model "${model}" --prompt "${PROMPT}" \
         --ctx "${CTX}" --max-tokens "${TOKENS}" --runs 3 \
         --spawn-workers 2 --base-port "$((port + 10))" --json \
@@ -62,6 +67,8 @@ with open(f"{evidence}/distributed-{precision}.json", encoding="utf-8") as handl
     distributed = json.load(handle)
 with open(f"{evidence}/three-{precision}.json", encoding="utf-8") as handle:
     three = json.load(handle)
+with open(f"{evidence}/four-{precision}.json", encoding="utf-8") as handle:
+    four = json.load(handle)
 with open(f"{evidence}/benchmark-{precision}.json", encoding="utf-8") as handle:
     benchmark = json.load(handle)
 
@@ -74,12 +81,19 @@ assert verification["distributed_allocation_verified"] is True, verification
 assert verification["distributed_compute_verified"] is True, verification
 assert len(participating) >= 2, workers
 assert len(computing) >= 2, workers
+assert all(worker["rss_bytes"] and worker["rss_bytes"] > 0 for worker in workers), workers
+assert len(distributed["requested_tensor_split"]) == 2, distributed["requested_tensor_split"]
+assert distributed["controller_rss_bytes"] and distributed["controller_rss_bytes"] > 0, distributed
 assert baseline["output"]["sha256"] == distributed["output"]["sha256"], (
     baseline["output"]["sha256"],
     distributed["output"]["sha256"],
 )
 assert three["output"]["sha256"] == baseline["output"]["sha256"], three
 assert len([w for w in three["workers"] if w["allocated_bytes"] > 0]) >= 3, three["workers"]
+assert len([w for w in three["workers"] if (w["graph_compute_messages"] or 0) > 0]) >= 3, three["workers"]
+assert four["output"]["sha256"] == baseline["output"]["sha256"], four
+assert len([w for w in four["workers"] if w["allocated_bytes"] > 0]) >= 4, four["workers"]
+assert len([w for w in four["workers"] if (w["graph_compute_messages"] or 0) > 0]) >= 4, four["workers"]
 assert benchmark["runs"] == 3, benchmark
 assert benchmark["outputs_identical"] is True, benchmark
 assert benchmark["verification"]["status"] == "allocation_and_compute_verified", benchmark
@@ -91,7 +105,7 @@ for worker in workers:
         f"{precision}: {worker['endpoint']} allocated={worker['allocated_bytes']} B "
         f"graph_compute={worker['graph_compute_messages']} cpu_ms={worker['cpu_time_ms']}"
     )
-print(f"{precision}: two-worker, three-worker and 3x benchmark: PASS")
+print(f"{precision}: two-, three- and four-worker and 3x benchmark: PASS")
 PY
 }
 
@@ -113,4 +127,27 @@ if grep -q "allocation_and_compute_verified" "${EVIDENCE}/unreachable-worker.log
 fi
 echo "unreachable-worker failure path: PASS"
 
-echo "distributed test: PASS (F16 + F32, repeated runs, failure path)"
+# A malformed model must be rejected before any backend launch.
+head -c 128 "${ROOT}/fixtures/generated/tiny-pocket-f16.gguf" > "${EVIDENCE}/truncated.gguf"
+if "${BIN}" baseline --model "${EVIDENCE}/truncated.gguf" --prompt "${PROMPT}" \
+    --ctx "${CTX}" --max-tokens "${TOKENS}" \
+    > "${EVIDENCE}/malformed-gguf.log" 2>&1; then
+    echo "malformed GGUF test unexpectedly succeeded" >&2
+    exit 1
+fi
+if grep -q "output (escaped)" "${EVIDENCE}/malformed-gguf.log"; then
+    echo "malformed GGUF test emitted inference output" >&2
+    exit 1
+fi
+echo "malformed GGUF rejection: PASS"
+
+# Insufficient worker memory must produce a planning error, never a run.
+if "${BIN}" plan --model "${ROOT}/fixtures/generated/tiny-pocket-f16.gguf" \
+    --ctx "${CTX}" --worker 127.0.0.1:59990=1MiB --worker 127.0.0.1:59991=1MiB \
+    > "${EVIDENCE}/insufficient-memory.log" 2>&1; then
+    echo "insufficient-memory plan unexpectedly succeeded" >&2
+    exit 1
+fi
+echo "insufficient-memory rejection: PASS"
+
+echo "distributed test: PASS (F16 + F32, 2/3/4 workers, repeated runs, failure paths)"

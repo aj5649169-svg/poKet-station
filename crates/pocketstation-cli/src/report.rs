@@ -66,8 +66,11 @@ pub struct MetricReport {
 impl MetricReport {
     pub fn new(metric: &pocketstation_backend::ExecutorMetric) -> Self {
         let decode_us = metric.total_us.saturating_sub(metric.ttft_us);
-        let decode_tokens_per_second = if decode_us > 0 {
-            metric.output_tokens as f64 * 1_000_000.0 / decode_us as f64
+        // TTFT covers the first generated token, so only the remaining tokens
+        // belong to the decode interval.
+        let decoded_after_first = metric.output_tokens.saturating_sub(1);
+        let decode_tokens_per_second = if decode_us > 0 && decoded_after_first > 0 {
+            f64::from(decoded_after_first) * 1_000_000.0 / decode_us as f64
         } else {
             0.0
         };
@@ -94,6 +97,8 @@ pub struct WorkerReport {
     /// `None` when the controller did not have the worker's log.
     pub graph_compute_messages: Option<usize>,
     pub cpu_time_ms: Option<u64>,
+    /// Resident set of the worker process, observed before termination.
+    pub rss_bytes: Option<u64>,
     pub log_path: Option<String>,
 }
 
@@ -113,6 +118,11 @@ pub struct RunReport {
     pub prompt: PromptReport,
     pub ctx: u32,
     pub max_tokens: u32,
+    /// Split requested from the controller; effective placement is reported
+    /// per worker through backend allocation evidence.
+    pub requested_tensor_split: Vec<f32>,
+    /// Controller RSS observed while building the report after inference.
+    pub controller_rss_bytes: Option<u64>,
     pub output: OutputReport,
     pub metrics: MetricReport,
     pub evidence: BackendEvidence,
@@ -131,4 +141,40 @@ pub struct BenchmarkReport {
     pub median_decode_tokens_per_second: f64,
     pub per_run: Vec<MetricReport>,
     pub verification: VerificationReport,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pocketstation_backend::ExecutorMetric;
+
+    fn metric(ttft_us: u64, total_us: u64, output_tokens: u32) -> ExecutorMetric {
+        ExecutorMetric {
+            schema: 1,
+            backend: "llama.cpp".to_owned(),
+            backend_pin: "test".to_owned(),
+            ttft_us,
+            total_us,
+            prompt_tokens: 4,
+            output_tokens,
+            ctx: 64,
+            max_tokens: 8,
+            model_size_bytes: 1,
+            model_params: 1,
+        }
+    }
+
+    #[test]
+    fn decode_rate_excludes_the_first_token() {
+        // 5 generated tokens, first arrives at 10 ms, total 30 ms: four
+        // tokens were decoded during the 20 ms decode interval.
+        let report = MetricReport::new(&metric(10_000, 30_000, 5));
+        assert!((report.decode_tokens_per_second - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decode_rate_is_zero_for_a_single_token() {
+        let report = MetricReport::new(&metric(10_000, 10_000, 1));
+        assert_eq!(report.decode_tokens_per_second, 0.0);
+    }
 }

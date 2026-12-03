@@ -10,8 +10,26 @@ use std::time::{Duration, Instant};
 use pocketstation_core::{parse_backend_evidence, BackendEvidence, Endpoint};
 use serde::{Deserialize, Serialize};
 
+use crate::hostinfo;
 use crate::paths::{BackendError, BackendPaths};
 use crate::process::{configure_child_lifetime, tail};
+
+/// A live worker process. `start_ticks` prevents a recycled PID from being
+/// mistaken for the original worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerIdentity {
+    pub pid: u32,
+    pub start_ticks: Option<u64>,
+}
+
+impl WorkerIdentity {
+    pub fn capture(pid: u32) -> Self {
+        Self {
+            pid,
+            start_ticks: hostinfo::process_start_ticks(pid),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct InferenceRequest {
@@ -24,8 +42,8 @@ pub struct InferenceRequest {
     pub tensor_split: Vec<f32>,
     pub timeout: Duration,
     pub baseline: bool,
-    /// Spawned worker PIDs, monitored so a worker crash aborts inference.
-    pub worker_pids: Vec<u32>,
+    /// Spawned workers, monitored so a crash or PID reuse aborts inference.
+    pub worker_identities: Vec<WorkerIdentity>,
     /// Set by the CLI's Ctrl+C handler. Checked by the executor polling loop.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -112,14 +130,18 @@ pub fn run_inference(
     let mut child = command
         .spawn()
         .map_err(|error| BackendError::Spawn(format!("{}: {error}", backend.executor.display())))?;
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| BackendError::InvalidEvidence("executor stdout pipe missing".to_owned()))?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| BackendError::InvalidEvidence("executor stderr pipe missing".to_owned()))?;
+    let Some(stdout_pipe) = child.stdout.take() else {
+        stop_child(&mut child);
+        return Err(BackendError::InvalidEvidence(
+            "executor stdout pipe missing".to_owned(),
+        ));
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        stop_child(&mut child);
+        return Err(BackendError::InvalidEvidence(
+            "executor stderr pipe missing".to_owned(),
+        ));
+    };
 
     let stdout_reader = std::thread::spawn(move || read_bounded(stdout_pipe, MAX_STDOUT_BYTES));
     let stderr_reader = std::thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
@@ -135,20 +157,20 @@ pub fn run_inference(
             let _ = stderr_reader.join();
             return Err(BackendError::Cancelled);
         }
-        for pid in &request.worker_pids {
-            if !process_alive(*pid) {
+        for worker in &request.worker_identities {
+            if !process_alive(worker) {
                 stop_child(&mut child);
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
-                return Err(BackendError::WorkerLost { pid: *pid });
+                return Err(BackendError::WorkerLost { pid: worker.pid });
             }
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if started.elapsed() >= request.timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_child(&mut child);
+                    let _ = stdout_reader.join();
                     let stderr = stderr_reader.join().unwrap_or((Vec::new(), false)).0;
                     return Err(BackendError::Timeout {
                         seconds: request.timeout.as_secs(),
@@ -157,7 +179,12 @@ pub fn run_inference(
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(error) => return Err(BackendError::StdIo(error)),
+            Err(error) => {
+                stop_child(&mut child);
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(BackendError::StdIo(error));
+            }
         }
     };
 
@@ -232,21 +259,31 @@ fn read_bounded<R: Read>(mut reader: R, limit: u64) -> (Vec<u8>, bool) {
     (collected, total > limit)
 }
 
-fn process_alive(pid: u32) -> bool {
+fn process_alive(worker: &WorkerIdentity) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", worker.pid)) else {
             return false;
         };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let mut fields = rest.split_whitespace();
         // Field 3 is the process state; zombies are no longer computing.
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().next())
-            .map(|state| state != "Z")
-            .unwrap_or(false)
+        if fields.next() == Some("Z") {
+            return false;
+        }
+        if let Some(expected) = worker.start_ticks {
+            let actual = hostinfo::process_start_ticks(worker.pid);
+            if actual != Some(expected) {
+                return false;
+            }
+        }
+        true
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = pid;
+        let _ = worker;
         true
     }
 }
@@ -293,7 +330,14 @@ mod tests {
 
     #[test]
     fn current_process_is_alive() {
-        assert!(process_alive(std::process::id()));
+        assert!(process_alive(&WorkerIdentity::capture(std::process::id())));
+    }
+
+    #[test]
+    fn recycled_pid_identity_is_rejected() {
+        let mut identity = WorkerIdentity::capture(std::process::id());
+        identity.start_ticks = Some(u64::MAX);
+        assert!(!process_alive(&identity));
     }
 
     #[test]
@@ -345,7 +389,7 @@ mod tests {
             tensor_split: Vec::new(),
             timeout: Duration::from_secs(10),
             baseline: true,
-            worker_pids: workers,
+            worker_identities: workers.into_iter().map(WorkerIdentity::capture).collect(),
             cancel,
         }
     }
@@ -363,6 +407,22 @@ mod tests {
         let started = Instant::now();
         let result = run_inference(&backend, &request(Some(flag), Vec::new()));
         assert!(matches!(result, Err(BackendError::Cancelled)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_the_executor_and_drains_pipes() {
+        let (root, backend) = fake_backend("#!/bin/sh\nexec sleep 5\n");
+        let mut timed = request(None, Vec::new());
+        timed.timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        let result = run_inference(&backend, &timed);
+        assert!(
+            matches!(result, Err(BackendError::Timeout { .. })),
+            "{result:?}"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(root);
     }

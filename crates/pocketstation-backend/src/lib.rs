@@ -11,6 +11,7 @@ pub mod process;
 
 pub use executor::{
     escape_bytes, run_inference, DeviceReport, ExecutorMetric, ExecutorOutput, InferenceRequest,
+    WorkerIdentity,
 };
 pub use paths::{
     manifest_for_paths, sha256_file, BackendError, BackendManifest, BackendPaths,

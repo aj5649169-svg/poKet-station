@@ -494,9 +494,14 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         None
     };
     let cpu_before = workers.as_ref().map(WorkerSet::cpu_ticks);
-    let worker_pids = workers
+    let worker_identities = workers
         .as_ref()
-        .map(|set| set.workers().iter().map(|worker| worker.pid).collect())
+        .map(|set| {
+            set.workers()
+                .iter()
+                .map(|worker| worker.identity())
+                .collect()
+        })
         .unwrap_or_default();
 
     let request = InferenceRequest {
@@ -506,10 +511,10 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         max_tokens: config.max_tokens,
         threads: config.threads,
         endpoints: endpoints.clone(),
-        tensor_split: split,
+        tensor_split: split.clone(),
         timeout: Duration::from_secs(config.timeout.max(1)),
         baseline: false,
-        worker_pids,
+        worker_identities,
         cancel: Some(options.cancelled.clone()),
     };
 
@@ -538,6 +543,12 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
 
     let logs = workers.as_ref().map(WorkerSet::logs);
     let cpu_after = workers.as_ref().map(WorkerSet::cpu_ticks);
+    let worker_rss = workers.as_ref().map(|set| {
+        set.workers()
+            .iter()
+            .map(|worker| hostinfo::process_rss_bytes(worker.pid))
+            .collect::<Vec<_>>()
+    });
 
     let mut worker_reports = Vec::with_capacity(endpoints.len());
     for (index, endpoint) in endpoints.iter().enumerate() {
@@ -572,6 +583,9 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
             allocated_bytes,
             graph_compute_messages,
             cpu_time_ms,
+            rss_bytes: worker_rss
+                .as_ref()
+                .and_then(|values| values.get(index).copied().flatten()),
             log_path: if spawned {
                 workers.as_ref().map(|workers| {
                     workers.workers()[index]
@@ -633,6 +647,8 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         },
         ctx: config.ctx,
         max_tokens: config.max_tokens,
+        requested_tensor_split: split.clone(),
+        controller_rss_bytes: hostinfo::process_rss_bytes(std::process::id()),
         output: OutputReport {
             bytes: output.stdout.len(),
             sha256: output_hash,
@@ -676,7 +692,7 @@ pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandE
         tensor_split: Vec::new(),
         timeout: Duration::from_secs(args.timeout.max(1)),
         baseline: true,
-        worker_pids: Vec::new(),
+        worker_identities: Vec::new(),
         cancel: Some(options.cancelled.clone()),
     };
     let output = run_inference(&backend, &request).map_err(map_backend)?;
@@ -691,6 +707,8 @@ pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandE
         },
         ctx: args.ctx,
         max_tokens: args.max_tokens,
+        requested_tensor_split: Vec::new(),
+        controller_rss_bytes: hostinfo::process_rss_bytes(std::process::id()),
         output: OutputReport {
             bytes: output.stdout.len(),
             sha256: hash_bytes(&output.stdout),
@@ -814,9 +832,13 @@ fn print_run(options: &CliOptions, report: &RunReport) {
         println!("workers:");
         for worker in &report.workers {
             println!(
-                "  {} allocated={} B graph_compute={} cpu_ms={} log={}",
+                "  {} allocated={} B rss={} B graph_compute={} cpu_ms={} log={}",
                 worker.endpoint,
                 worker.allocated_bytes,
+                worker
+                    .rss_bytes
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned()),
                 worker
                     .graph_compute_messages
                     .map(|value| value.to_string())
@@ -830,6 +852,13 @@ fn print_run(options: &CliOptions, report: &RunReport) {
         }
     }
     println!("verification: {}", report.verification.status);
+    println!(
+        "controller rss: {} B",
+        report
+            .controller_rss_bytes
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unknown".to_owned())
+    );
     println!("backend pin: {}", EXPECTED_LLAMA_PIN);
     for note in &report.verification.notes {
         println!("note: {note}");

@@ -4,7 +4,7 @@
 //! stay on disk; the backend memory-maps and streams them to worker devices.
 //! Every length, count, dimension and offset is checked before use.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -63,6 +63,16 @@ pub enum GgufError {
     TooManyDims(String, u32, u32),
     #[error("tensor {0:?} has zero extent in dimension {1}")]
     ZeroExtent(String, usize),
+    #[error("metadata key {0:?} appears more than once")]
+    DuplicateMetadataKey(String),
+    #[error("tensor name {0:?} appears more than once")]
+    DuplicateTensorName(String),
+    #[error("tensor {name:?} offset {offset} is not aligned to {alignment} bytes")]
+    MisalignedTensorOffset {
+        name: String,
+        offset: u64,
+        alignment: u64,
+    },
     #[error("tensor descriptors are not ordered by ascending data offset ({0:?} after {1:?})")]
     UnorderedTensorOffsets(String, String),
     #[error("tensor data region starts at {start} but the file is only {file} bytes")]
@@ -268,14 +278,20 @@ impl GgufModel {
         for _ in 0..kv_count {
             let key = reader.string()?;
             let value = reader.value(0)?;
-            metadata.insert(key, value);
+            if metadata.insert(key.clone(), value).is_some() {
+                return Err(GgufError::DuplicateMetadataKey(key));
+            }
         }
 
         let mut tensors = Vec::with_capacity(
             usize::try_from(tensor_count).map_err(|_| GgufError::LengthOverflow(tensor_count))?,
         );
+        let mut tensor_names = BTreeSet::new();
         for _ in 0..tensor_count {
             let name = reader.string()?;
+            if !tensor_names.insert(name.clone()) {
+                return Err(GgufError::DuplicateTensorName(name));
+            }
             let n_dims = reader.u32()?;
             if n_dims > MAX_TENSOR_DIMS {
                 return Err(GgufError::TooManyDims(name, n_dims, MAX_TENSOR_DIMS));
@@ -300,10 +316,12 @@ impl GgufModel {
             });
         }
 
-        let alignment = metadata
-            .get("general.alignment")
-            .and_then(Value::as_u64)
-            .unwrap_or(32);
+        let alignment = match metadata.get("general.alignment") {
+            Some(value) => value.as_u64().ok_or_else(|| GgufError::WrongType {
+                key: "general.alignment".to_owned(),
+            })?,
+            None => 32,
+        };
         if alignment == 0 || !alignment.is_power_of_two() || alignment > 1 << 20 {
             return Err(GgufError::InvalidMetadata(format!(
                 "general.alignment must be a power of two up to 1048576, got {alignment}"
@@ -316,6 +334,15 @@ impl GgufModel {
                 start: tensor_data_start,
                 file: file_bytes,
             });
+        }
+        for tensor in &tensors {
+            if tensor.offset % alignment != 0 {
+                return Err(GgufError::MisalignedTensorOffset {
+                    name: tensor.name.clone(),
+                    offset: tensor.offset,
+                    alignment,
+                });
+            }
         }
         let available = file_bytes - tensor_data_start;
 
@@ -392,9 +419,12 @@ impl GgufModel {
             None => head_count,
         };
         let context_length = self.required_u64(format!("{architecture}.context_length"))?;
-        let rope_dimension_count = self
-            .get(&format!("{architecture}.rope.dimension_count"))
-            .and_then(Value::as_u64);
+        let rope_dimension_count = match self.get(&format!("{architecture}.rope.dimension_count")) {
+            Some(value) => Some(value.as_u64().ok_or_else(|| GgufError::WrongType {
+                key: format!("{architecture}.rope.dimension_count"),
+            })?),
+            None => None,
+        };
         let file_type = self.get("general.file_type").and_then(Value::as_u64);
 
         if block_count == 0 || block_count > 1024 {
@@ -641,9 +671,11 @@ impl<R: Read> Reader<'_, R> {
                 if count > MAX_ARRAY_ITEMS {
                     return Err(GgufError::ArrayTooLong(count, MAX_ARRAY_ITEMS));
                 }
-                let capacity =
-                    usize::try_from(count).map_err(|_| GgufError::LengthOverflow(count))?;
-                let mut items = Vec::with_capacity(capacity);
+                // Do not trust the declared item count for a large upfront
+                // allocation; grow only as values are actually read.
+                let initial = usize::try_from(count.min(4096))
+                    .map_err(|_| GgufError::LengthOverflow(count))?;
+                let mut items = Vec::with_capacity(initial);
                 for _ in 0..count {
                     items.push(self.typed_value(item_type, depth + 1)?);
                 }
@@ -676,9 +708,11 @@ impl<R: Read> Reader<'_, R> {
                 if count > MAX_ARRAY_ITEMS {
                     return Err(GgufError::ArrayTooLong(count, MAX_ARRAY_ITEMS));
                 }
-                let capacity =
-                    usize::try_from(count).map_err(|_| GgufError::LengthOverflow(count))?;
-                let mut items = Vec::with_capacity(capacity);
+                // Do not trust the declared item count for a large upfront
+                // allocation; grow only as values are actually read.
+                let initial = usize::try_from(count.min(4096))
+                    .map_err(|_| GgufError::LengthOverflow(count))?;
+                let mut items = Vec::with_capacity(initial);
                 for _ in 0..count {
                     items.push(self.typed_value(item_type, depth + 1)?);
                 }
@@ -817,6 +851,87 @@ mod tests {
         let error = GgufModel::from_reader(&mut &bytes[..], bytes.len() as u64, Path::new("x"))
             .unwrap_err();
         assert!(matches!(error, GgufError::OutOfBounds { .. }));
+    }
+
+    #[test]
+    fn rejects_duplicate_metadata_keys() {
+        let mut builder = Builder::new();
+        builder.bytes[16..24].copy_from_slice(&2u64.to_le_bytes());
+        let builder = builder
+            .string("general.architecture")
+            .u32(8)
+            .string("llama")
+            .string("general.architecture")
+            .u32(8)
+            .string("llama");
+        let bytes = builder.build();
+        let error = GgufModel::from_reader(&mut &bytes[..], bytes.len() as u64, Path::new("x"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GgufError::DuplicateMetadataKey(ref key) if key == "general.architecture"
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_tensor_names() {
+        let mut builder = Builder::new();
+        builder.bytes[8..16].copy_from_slice(&2u64.to_le_bytes());
+        for offset in [0u64, 32] {
+            builder = builder
+                .string("token_embd.weight")
+                .u32(1)
+                .u64(1)
+                .u32(1)
+                .u64(offset);
+        }
+        let mut bytes = builder.build();
+        let padded = align_up(bytes.len() as u64, 32).unwrap();
+        bytes.resize(padded as usize + 64, 0);
+        let error = GgufModel::from_reader(&mut &bytes[..], bytes.len() as u64, Path::new("x"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GgufError::DuplicateTensorName(ref name) if name == "token_embd.weight"
+        ));
+    }
+
+    #[test]
+    fn rejects_non_integer_alignment() {
+        let mut builder = Builder::new();
+        builder.bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
+        let bytes = builder
+            .string("general.alignment")
+            .u32(8)
+            .string("32")
+            .build();
+        let error = GgufModel::from_reader(&mut &bytes[..], bytes.len() as u64, Path::new("x"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GgufError::WrongType { ref key } if key == "general.alignment"
+        ));
+    }
+
+    #[test]
+    fn rejects_unaligned_tensor_offset() {
+        let mut builder = Builder::new();
+        builder.bytes[8..16].copy_from_slice(&1u64.to_le_bytes());
+        let builder = builder
+            .string("token_embd.weight")
+            .u32(1)
+            .u64(1)
+            .u32(1)
+            .u64(1);
+        let mut bytes = builder.build();
+        let padded = align_up(bytes.len() as u64, 32).unwrap();
+        bytes.resize(padded as usize + 64, 0);
+        let error = GgufModel::from_reader(&mut &bytes[..], bytes.len() as u64, Path::new("x"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GgufError::MisalignedTensorOffset { offset: 1, .. }
+        ));
     }
 
     #[test]
