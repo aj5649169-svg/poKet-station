@@ -10,8 +10,11 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 - Phase I CI: run
   [#4](https://github.com/aj5649169-svg/poKet-station/actions/runs/47185751886),
   all three jobs passed on `7a89ae2`.
-- Phase II checkpoint: the commit containing this ledger update. Its CI run is
-  pending until push; do not mark it green before that run passes.
+- Phase II code checkpoint: `b0dcdfce7aeb8159ff1ec147bfe211cf06fa2da3`.
+- Phase II CI: run
+  [#6](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190210114),
+  all three jobs passed on `b0dcdfc`. This ledger-only update sits on top of that
+  tested code commit.
 - Backend: llama.cpp `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (tag `b12658`),
   MIT. The pin is outside the CVE-2026-137567 affected range.
 - Rust toolchain: 1.90.0; `Cargo.lock` committed; native manifest records both
@@ -30,7 +33,7 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 | P1 CLI/planner/failure handling | PASS | 23 core tests (2/3/4-node planning, shortages, overflow, context, duplicate/unaligned GGUF), 4 CLI tests (metric and worker-limit regressions) and 12 backend tests (cancellation, timeout, worker loss, PID reuse, bounded pipes) |
 | P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED; rebuilt after native hardening, package SHA-256 `4fe9f99...` |
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
-| P3 CI green on implementation SHA | PASS on Phase I `7a89ae2` | Run #4, Rust + Android + real-host jobs all green. Phase II run pending. |
+| P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
 
 ## Phase I completion fix
@@ -136,8 +139,8 @@ Exact revisions and license findings are in `docs/research.md`:
 - RPC protocol version is checked by upstream HELLO during executor startup, not
   by `pocketstation status`; remote pin identity is not cryptographically proven.
 - The synthetic fixtures are not language models; their output is arbitrary bytes.
-- The Phase II checkpoint's CI run is pending. The Android package was rebuilt
-  locally and ELF-inspected; it has not been run on a phone.
+- The Android package was rebuilt locally and ELF-inspected; it has not been
+  run on a phone.
 
 ## Next commands
 

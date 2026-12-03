@@ -47,10 +47,9 @@ greedy sampling.
 | `./scripts/build-android.sh` | PASS (Phase II native source): `b12658` cross-build, ELF inspection, package + SHA-256 |
 | `actionlint .github/workflows/ci.yml` | PASS |
 | GitHub Actions run [#2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063) | PASS on `0b36e25`: all three jobs |
-| GitHub Actions run [#4](https://github.com/aj5649169-svg/poKet-station/actions/runs/47185751886) | PASS on `7a89ae2`: Rust, Android and real-host jobs; fixed the backend toolchain-component failure |
-
-Phase II changes are covered by the local commands above. Their own CI run is
-pending until the Phase II commit is pushed.
+| GitHub Actions run [#4](https://github.com/aj5649169-svg/poKet-station/actions/runs/47185751886) | PASS on Phase I `7a89ae2`: Rust, Android and real-host jobs; fixed the backend toolchain-component failure |
+| GitHub Actions run [#5](https://github.com/aj5649169-svg/poKet-station/actions/runs/47189513716) | PASS on `bfe4ec5`: all three Phase II jobs, including the 4-worker integration |
+| GitHub Actions run [#6](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190210114) | PASS on Phase II `b0dcdfc`: all three jobs after the worker-bound change |
 
 ### Host distributed results
 
@@ -167,7 +166,7 @@ conservative (it includes padding).
 | P1 CLI, planner, failure handling | **PASS** | `plan` 2/3/4-node tests, checked arithmetic, context/worker/manual-mode refusals, cancellation/timeout/worker-loss/PID-reuse tests, malformed GGUF, actionable errors and exit codes |
 | P2 Android ARM64 build + inspection | **PASS (build/inspection)** | NDK r27c cross-build after the Phase II executor changes, ELF checks, checksummed package, Termux guide and phone helper |
 | P2 Termux/phone runtime | **NOT RUN** | No physical device or working Android runtime in this environment |
-| P3 configured CI green on implementation SHA | **PASS on Phase I checkpoint `7a89ae2`** | Run #4 passed all three jobs. Phase II needs its own run. |
+| P3 configured CI green on implementation SHA | **PASS on Phase II checkpoint `b0dcdfc`** | Run #6 passed all three jobs; run #5 also passed on `bfe4ec5`. |
 | P4 physical multi-phone, F16 capacity demonstration | **NOT RUN** | No phones available; scripts and guide are ready, no result is claimed |
 
 ## What these results do and do not prove
