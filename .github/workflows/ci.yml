@@ -65,7 +65,8 @@ jobs:
       - name: Install pinned Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
-          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+            --component rustfmt,clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: actions/cache@v4
@@ -130,7 +131,8 @@ jobs:
       - name: Install pinned Rust toolchain and Android target
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
-          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+            --component rustfmt,clippy
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustup target add aarch64-linux-android
 
