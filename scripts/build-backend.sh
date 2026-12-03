@@ -3,8 +3,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PIN="6122b566b0a93aac37d1c25f107333c39dd96b8a"
-TAG="b12249"
+PIN="03813c56e47f6cd7a9b9bc2ad8edcebed88ce342"
+TAG="b12658"
 BUILD_DIR="${ROOT}/native/build"
 CMAKE="${CMAKE:-cmake}"
 

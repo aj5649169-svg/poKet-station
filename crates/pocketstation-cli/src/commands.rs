@@ -2,10 +2,12 @@
 
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pocketstation_backend::{
-    escape_bytes, hostinfo, run_inference, sha256_file, BackendError, BackendPaths,
+    escape_bytes, hostinfo, run_inference, sha256_file, BackendError, BackendPaths, ExecutorMetric,
     InferenceRequest, WorkerSet, EXPECTED_LLAMA_PIN,
 };
 use pocketstation_core::plan::plan as build_plan;
@@ -22,6 +24,7 @@ pub struct CliOptions {
     pub backend_dir: Option<PathBuf>,
     pub verify_backend: bool,
     pub json: bool,
+    pub cancelled: Arc<AtomicBool>,
 }
 
 fn backend(options: &CliOptions) -> Result<BackendPaths, CommandError> {
@@ -36,10 +39,29 @@ fn map_backend(error: BackendError) -> CommandError {
         | BackendError::InvalidEvidence(_) => CommandError::evidence(error.to_string()),
         BackendError::WorkerStartup { .. }
         | BackendError::Timeout { .. }
+        | BackendError::Cancelled
+        | BackendError::WorkerLost { .. }
+        | BackendError::OutputLimit { .. }
         | BackendError::ExecutorFailed { .. }
         | BackendError::Spawn(_) => CommandError::runtime(error),
         other => CommandError::backend(other.to_string()),
     }
+}
+
+fn validate_executor_metric(metric: &ExecutorMetric) -> Result<(), CommandError> {
+    if metric.schema != 1 {
+        return Err(CommandError::evidence(format!(
+            "native executor reported unsupported metric schema {}",
+            metric.schema
+        )));
+    }
+    if metric.backend_pin != EXPECTED_LLAMA_PIN {
+        return Err(CommandError::evidence(format!(
+            "native executor was built against {} but this controller requires {}",
+            metric.backend_pin, EXPECTED_LLAMA_PIN
+        )));
+    }
+    Ok(())
 }
 
 fn parse_size(text: &str) -> Result<u64, CommandError> {
@@ -472,6 +494,10 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         None
     };
     let cpu_before = workers.as_ref().map(WorkerSet::cpu_ticks);
+    let worker_pids = workers
+        .as_ref()
+        .map(|set| set.workers().iter().map(|worker| worker.pid).collect())
+        .unwrap_or_default();
 
     let request = InferenceRequest {
         model: config.model.clone(),
@@ -483,6 +509,8 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         tensor_split: split,
         timeout: Duration::from_secs(config.timeout.max(1)),
         baseline: false,
+        worker_pids,
+        cancel: Some(options.cancelled.clone()),
     };
 
     let output = match run_inference(&backend, &request) {
@@ -494,6 +522,19 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
             return Err(map_backend(error));
         }
     };
+
+    validate_executor_metric(&output.metric)?;
+
+    if spawned {
+        if let Some(set) = workers.as_mut() {
+            if !set.all_running() {
+                set.terminate_all();
+                return Err(CommandError::runtime(
+                    "a spawned worker exited during inference; refusing to report a partial result",
+                ));
+            }
+        }
+    }
 
     let logs = workers.as_ref().map(WorkerSet::logs);
     let cpu_after = workers.as_ref().map(WorkerSet::cpu_ticks);
@@ -635,8 +676,11 @@ pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandE
         tensor_split: Vec::new(),
         timeout: Duration::from_secs(args.timeout.max(1)),
         baseline: true,
+        worker_pids: Vec::new(),
+        cancel: Some(options.cancelled.clone()),
     };
     let output = run_inference(&backend, &request).map_err(map_backend)?;
+    validate_executor_metric(&output.metric)?;
     let report = RunReport {
         schema: 1,
         mode: "single_device_baseline".to_owned(),

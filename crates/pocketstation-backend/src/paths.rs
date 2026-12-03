@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// llama.cpp release used for this implementation.
-pub const EXPECTED_LLAMA_PIN: &str = "6122b566b0a93aac37d1c25f107333c39dd96b8a";
-pub const EXPECTED_LLAMA_TAG: &str = "b12249";
+pub const EXPECTED_LLAMA_PIN: &str = "03813c56e47f6cd7a9b9bc2ad8edcebed88ce342";
+pub const EXPECTED_LLAMA_TAG: &str = "b12658";
 pub const MANIFEST_NAME: &str = "backend-manifest.json";
 
 #[derive(Debug, Error)]
@@ -47,6 +47,12 @@ pub enum BackendError {
     },
     #[error("inference timed out after {seconds}s")]
     Timeout { seconds: u64, stderr_tail: String },
+    #[error("inference cancelled by user")]
+    Cancelled,
+    #[error("worker process {pid} exited during inference; cancelling the request")]
+    WorkerLost { pid: u32 },
+    #[error("native executor {stream} exceeded the {limit}-byte capture limit")]
+    OutputLimit { stream: &'static str, limit: u64 },
     #[error("native executor exited with code {code}: {message}")]
     ExecutorFailed { code: i32, message: String },
     #[error("native executor returned malformed evidence: {0}")]
@@ -77,10 +83,17 @@ pub struct BackendPaths {
 
 impl BackendPaths {
     pub fn discover(explicit: Option<&Path>, verify: bool) -> Result<Self, BackendError> {
-        let root = explicit
+        let root = if let Some(root) = explicit
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("POCKETSTATION_BACKEND_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("native/build"));
+        {
+            root
+        } else {
+            default_backend_roots()
+                .into_iter()
+                .find(|candidate| has_backend_binaries(candidate))
+                .unwrap_or_else(|| PathBuf::from("native/build"))
+        };
 
         if !root.is_dir() {
             return Err(BackendError::MissingDirectory(root));
@@ -147,6 +160,31 @@ fn first_existing(paths: &[PathBuf]) -> Option<PathBuf> {
     paths.iter().find(|path| path.is_file()).cloned()
 }
 
+/// Candidate backend roots, most specific first:
+/// - next to the CLI binary (installed package `bin/`),
+/// - the package root one level above `bin/`,
+/// - the development build directory.
+fn default_backend_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(directory) = executable.parent() {
+            roots.push(directory.to_path_buf());
+            if let Some(parent) = directory.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+    }
+    roots.push(PathBuf::from("native/build"));
+    roots
+}
+
+fn has_backend_binaries(root: &Path) -> bool {
+    let executor =
+        root.join("pocketstation-exec").is_file() || root.join("bin/pocketstation-exec").is_file();
+    let rpc = root.join("ggml-rpc-server").is_file() || root.join("bin/ggml-rpc-server").is_file();
+    executor && rpc && root.join(MANIFEST_NAME).is_file()
+}
+
 fn verify_hash(path: &Path, expected: &str) -> Result<(), BackendError> {
     if expected.is_empty() {
         return Err(BackendError::Unverified(
@@ -199,4 +237,30 @@ pub fn manifest_for_paths(
         executor_sha256: sha256_file(executor)?,
         rpc_server_sha256: sha256_file(rpc_server)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_root_is_preferred_over_bin_without_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "pocketstation-discovery-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("create temp package");
+        std::fs::write(bin.join("pocketstation-exec"), b"exec").expect("exec");
+        std::fs::write(bin.join("ggml-rpc-server"), b"rpc").expect("rpc");
+        std::fs::write(root.join(MANIFEST_NAME), b"{}").expect("manifest");
+
+        assert!(has_backend_binaries(&root), "package root must be usable");
+        assert!(
+            !has_backend_binaries(&bin),
+            "bin without a manifest must not shadow the package root"
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
 }

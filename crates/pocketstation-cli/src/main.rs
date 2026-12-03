@@ -3,6 +3,8 @@ mod report;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
@@ -181,7 +183,14 @@ struct BenchmarkArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let options = cli.options();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let handler_flag = cancelled.clone();
+    if let Err(error) = ctrlc::set_handler(move || {
+        handler_flag.store(true, Ordering::SeqCst);
+    }) {
+        eprintln!("pocketstation: warning: could not install Ctrl+C handler: {error}");
+    }
+    let options = cli.options(cancelled);
     let result = match cli.command {
         Command::Worker(args) => commands::worker(&options, args),
         Command::Status(args) => commands::status(&options, args),
@@ -249,11 +258,12 @@ impl std::fmt::Display for CommandError {
 pub(crate) use commands::CliOptions;
 
 impl Cli {
-    pub(crate) fn options(&self) -> CliOptions {
+    pub(crate) fn options(&self, cancelled: Arc<AtomicBool>) -> CliOptions {
         CliOptions {
             backend_dir: self.backend_dir.clone(),
             verify_backend: !self.allow_unverified_backend,
             json: self.json,
+            cancelled,
         }
     }
 }

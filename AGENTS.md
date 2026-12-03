@@ -22,7 +22,7 @@ scripts/                       fetch, build, fixture, integration, Android
 fixtures/                      deterministic synthetic GGUF generator
 ```
 
-Backend pin: llama.cpp `6122b566b0a93aac37d1c25f107333c39dd96b8a` (`b12249`).
+Backend pin: llama.cpp `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (`b12658`).
 Rust toolchain: 1.90.0. `Cargo.lock` and the backend manifest are authoritative.
 Upstream source is fetched into `vendor/llama.cpp` and is not committed.
 
@@ -85,6 +85,8 @@ instructions take precedence when they conflict.
 
 ## Known limits
 
-P0/P1 are verified on a Linux host. P2 is verified as a cross-build and ELF
-inspection only; Termux/phone runtime is NOT RUN. P4 physical multi-phone and
-F16 capacity are NOT RUN. Do not upgrade those gates without new evidence.
+P0/P1 are verified on a Linux host for F16 and F32. P2 is verified as a
+cross-build and ELF inspection only; Termux/phone runtime is NOT RUN. P3 was
+verified by CI run 46939388063 on implementation commit 0b36e25; each new commit
+needs its own green run. P4 physical multi-phone and F16 capacity are NOT RUN.
+Do not upgrade those gates without new evidence.

@@ -12,7 +12,7 @@ faster.
 The first interface is a Termux/Linux CLI. There is no APK, Android GUI, cloud
 service or LittleBit Chat integration.
 
-## Status (verified 2026-12-02)
+## Status (verified 2026-12-03)
 
 | Gate | Status |
 |---|---|
@@ -20,13 +20,14 @@ service or LittleBit Chat integration.
 | P1: Rust CLI, checked planner, explicit failure handling | **PASS** |
 | P2: Android ARM64 cross-build, ELF inspection, checksummed package | **PASS (build/inspection)** |
 | P2: Termux/physical-phone runtime | **NOT RUN** |
-| P3: CI green on the implementation commit | **BLOCKED** — workflow is valid, but GitHub has no Actions workflow registered for this repository |
+| P3: CI green on the implementation commit | **PASS** — [run #2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063), all three jobs and both artifacts |
 | P4: physical multi-phone, F16 capacity demonstration | **NOT RUN** |
 
-Headline host result: a 4-block synthetic F16 fixture produced **byte-identical
-output** on one CPU and on two RPC workers. Each worker reported nonzero model
-allocation and logged `GRAPH_COMPUTE`; a three-worker run also passed. These are
-functional results on a sandbox host, not phone benchmarks.
+Headline host result: a 4-block synthetic fixture produced **byte-identical
+output** on one CPU and on two RPC workers, for both **F16 and F32**. Each
+worker reported nonzero model allocation and logged `GRAPH_COMPUTE`; three-worker
+runs and 3× repeated runs also passed. These are functional results on a sandbox
+host, not phone benchmarks.
 
 Details, exact hashes and commands: [`docs/verification.md`](docs/verification.md).
 
@@ -41,7 +42,7 @@ Controller: Rust CLI + pocketstation-exec (llama.cpp)
 
 - **Rust** owns the CLI, GGUF metadata, memory planning, worker lifecycle,
   deadlines, metrics and evidence validation.
-- **llama.cpp at `b12249` (`6122b566…`)** owns GGUF loading, layer/KV placement,
+- **llama.cpp at `b12658` (`03813c56e…`)** owns GGUF loading, layer/KV placement,
   graph scheduling and kernels. The native executor is a narrow process
   boundary over upstream `llama` and `ggml-rpc` libraries.
 - The topology is a **star**, not peer-to-peer pipelining. The controller reads
@@ -122,8 +123,10 @@ Run the integration test:
 
 It fails unless at least two workers report allocation, every spawned worker
 logs `GRAPH_COMPUTE`, and distributed output equals the baseline byte-for-byte.
-It also runs a three-worker session. Host workers share physical RAM; this is
-labelled `multiprocess_host`, not pooled phone memory.
+It runs two- and three-worker sessions plus a 3× repeated benchmark for both the
+F16 and F32 fixtures, then checks that an unreachable worker fails instead of
+producing a report. Host workers share physical RAM; this is labelled
+`multiprocess_host`, not pooled phone memory.
 
 ## Commands
 
@@ -157,28 +160,35 @@ rustup target add aarch64-linux-android
 This produces `dist/pocketstation-android-arm64.tar.gz` and a SHA-256 file. The
 script checks AArch64, PIE, `/system/bin/linker64`, and rejects glibc-era
 dependencies. The package contains the Rust CLI, native executor, pinned RPC
-server, licenses and the Termux guide.
+server, `share/phone-demo.sh`, licenses and the Termux guide.
 
-Install and two-phone instructions:
-[`docs/termux.md`](docs/termux.md). A phone run is **not** verified here.
+Install, two-phone and three-phone instructions:
+[`docs/termux.md`](docs/termux.md). For an untrusted network, use the SSH tunnel
+procedure in [`docs/security.md`](docs/security.md). A phone run is **not**
+verified here.
 
 ## Security
 
-The llama.cpp RPC channel is **unauthenticated and unencrypted**, and the pinned
-upstream deserializer is affected by the class described in
-`GHSA-j8rj-fmpv-wcxw`. The Rust control plane does not fix that data plane.
+The llama.cpp RPC channel is **unauthenticated and unencrypted**. The pin is
+`b12658`, which fixes CVE-2026-34159 and CVE-2026-137567; the previous `b12249`
+was inside the CVE-2026-137567 affected range. That does not make the RPC data
+plane safe against a malicious client, and the Rust control plane does not add
+authentication or encryption.
 
 - Workers bind `127.0.0.1` by default.
 - Non-loopback bind/connection requires `--allow-trusted-lan` and warns.
 - Never port-forward the RPC port or use public Wi-Fi.
 - A hotspot is reachability control, not cryptographic security.
+- For phone runs off a fully trusted network, use the SSH tunnel procedure in
+  `docs/security.md`; keep the worker on loopback.
 
 Read [`docs/security.md`](docs/security.md) before using phones.
 
 ## Limitations
 
 - No transparent shared memory; devices contribute storage and compute.
-- No fault tolerance, request replay, discovery, encryption or GPU offload.
+- No recovery, request replay, discovery, RPC encryption/authentication or GPU
+  offload. Worker loss fails the request; it is not retried.
 - No physical-device performance, thermal or capacity result.
 - The synthetic fixture is not a language model; its output is arbitrary bytes.
 - Model weights are not distributed by this repository. Review the license of
@@ -198,12 +208,11 @@ fixtures/                      deterministic synthetic model generator
 docs/                          architecture, ADR, security, Termux, verification
 ```
 
-CI has independent Rust quality, real host distributed inference and Android
-ARM64 jobs: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The file
-passes `actionlint` v1.7.7, but GitHub currently reports **zero registered
-workflows** for this repository, so no run exists. Enable Actions under Settings
-→ Actions → General before treating CI as evidence. CI does not replace a phone
-test.
+CI has independent Rust quality, F16/F32 host inference and Android ARM64 jobs:
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml). [Run
+#2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063)
+passed all three jobs and uploaded `pocketstation-host-evidence` and
+`pocketstation-android-arm64`. CI does not replace a phone test.
 
 ## License and credits
 

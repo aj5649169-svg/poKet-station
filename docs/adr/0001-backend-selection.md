@@ -23,7 +23,7 @@ Revisions resolved with `git ls-remote` on 2026-12-02:
 
 | Candidate | Revision | License | Relevant capability | Why not chosen |
 |---|---|---|---|---|
-| llama.cpp | `6122b566b0a93aac37d1c25f107333c39dd96b8a` (tag `b12249`) | MIT | `ggml-rpc-server` exposes remote ggml devices; llama.cpp loads GGUF, splits layers across devices, supports CPU/F16/F32, documents Android/Termux builds | Experimental, unauthenticated RPC; star topology; no fault tolerance |
+| llama.cpp | `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (tag `b12658`) | MIT | `ggml-rpc-server` exposes remote ggml devices; llama.cpp loads GGUF, splits layers across devices, supports CPU/F16/F32, documents Android/Termux builds | Experimental, unauthenticated RPC; star topology; no fault tolerance |
 | Distributed Llama | `56b665c9bd36d57c1559f3e0644f528b66552cfa` | MIT | Tensor-parallel CPU inference, ARM optimizations, power-of-two nodes | Requires its own converted model format and q40/f32 synchronization combinations; not GGUF-first; tensor split tied to KV heads |
 | Prima.cpp | `288df6a2cc2120387e12d6f40798f30cc525c9ea` | MIT | Heterogeneous home clusters, pipelined-ring parallelism, mmap prefetch, Halda scheduler, 30-70B focus | Larger control/data plane (ZMQ, scheduler, disk prefetch) than the smallest 2-4 phone slice needs |
 | DistAi | `b1c17109498e87b3db99f8f23648d84483b68bb9` | not reviewed for reuse | Android distributed prototype | Research input only; not a maintained inference backend dependency |
@@ -36,7 +36,7 @@ Sources: <https://github.com/ggml-org/llama.cpp>,
 
 ## Decision
 
-Use **llama.cpp's RPC backend at tag `b12249`** as the only inference engine,
+Use **llama.cpp's RPC backend at tag `b12658`** as the only inference engine,
 with:
 
 - unmodified upstream checkout pinned by commit;
@@ -76,10 +76,11 @@ with:
 - **No fault tolerance.** A worker loss fails the request; there is no automatic
   replay or migration. The assignment requires explicit failure, not silent
   recovery.
-- **RPC is insecure.** The pinned RPC backend is unauthenticated and has a
-  published memory-safety advisory. The prototype binds loopback by default and
-  requires an explicit `--allow-trusted-lan` flag elsewhere. See
-  `docs/security.md`.
+- **RPC is unauthenticated.** The pinned `b12658` includes fixes for
+  CVE-2026-34159 and CVE-2026-137567, but upstream still calls the RPC backend
+  fragile and insecure. The prototype binds loopback by default, requires an
+  explicit `--allow-trusted-lan` flag elsewhere, and documents an SSH tunnel for
+  phone runs. See `docs/security.md`.
 - **Android runtime is unverified.** Cross-build and ELF inspection pass; no
   physical phone run is claimed.
 - **No GPU work.** Vulkan/OpenCL/Heterogeneous offload is future work.

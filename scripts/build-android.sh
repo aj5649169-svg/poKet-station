@@ -10,8 +10,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PIN="6122b566b0a93aac37d1c25f107333c39dd96b8a"
-TAG="b12249"
+PIN="03813c56e47f6cd7a9b9bc2ad8edcebed88ce342"
+TAG="b12658"
 API="${ANDROID_API:-28}"
 NDK="${ANDROID_NDK:-${ANDROID_NDK_ROOT:-}}"
 BUILD_DIR="${ROOT}/native/build-android"
@@ -61,8 +61,20 @@ cp "${BUILD_DIR}/bin/ggml-rpc-server" "${PACKAGE}/bin/"
 cp "${ROOT}/THIRD_PARTY_NOTICES.md" "${PACKAGE}/share/"
 cp "${ROOT}/LICENSE" "${PACKAGE}/share/"
 cp "${ROOT}/docs/termux.md" "${PACKAGE}/share/"
+cp "${ROOT}/scripts/phone-demo.sh" "${PACKAGE}/share/"
 cp "${ROOT}/vendor/llama.cpp/LICENSE" "${PACKAGE}/share/LLAMA_CPP_LICENSE"
-chmod 755 "${PACKAGE}/bin/"*
+chmod 755 "${PACKAGE}/bin/"* "${PACKAGE}/share/phone-demo.sh"
+executor_sha="$(sha256sum "${PACKAGE}/bin/pocketstation-exec" | cut -d' ' -f1)"
+rpc_sha="$(sha256sum "${PACKAGE}/bin/ggml-rpc-server" | cut -d' ' -f1)"
+cat > "${PACKAGE}/backend-manifest.json" <<EOF
+{
+  "schema": 1,
+  "llama_pin": "${PIN}",
+  "llama_tag": "${TAG}",
+  "executor_sha256": "${executor_sha}",
+  "rpc_server_sha256": "${rpc_sha}"
+}
+EOF
 
 inspect() {
     local binary="$1"
@@ -92,7 +104,7 @@ done
 
 
 tar -czf "${DIST_ROOT}/pocketstation-android-arm64.tar.gz" -C "${DIST_ROOT}" pocketstation-android-arm64
-sha256sum "${DIST_ROOT}/pocketstation-android-arm64.tar.gz" \
-    > "${DIST_ROOT}/pocketstation-android-arm64.tar.gz.sha256"
+(cd "${DIST_ROOT}" && sha256sum pocketstation-android-arm64.tar.gz \
+    > pocketstation-android-arm64.tar.gz.sha256)
 echo "packaged ${DIST_ROOT}/pocketstation-android-arm64.tar.gz"
 echo "llama.cpp ${TAG} (${PIN}); Android API ${API}; ABI arm64-v8a"

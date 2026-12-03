@@ -26,6 +26,8 @@ pocketstation-android-arm64/
   bin/pocketstation        # Rust controller/worker CLI
   bin/pocketstation-exec   # narrow llama.cpp executor
   bin/ggml-rpc-server      # pinned upstream RPC worker
+  backend-manifest.json    # pin and binary hashes checked by the CLI
+  share/phone-demo.sh      # controller-side 2/3-phone helper
   share/LLAMA_CPP_LICENSE
   share/THIRD_PARTY_NOTICES.md
   share/LICENSE
@@ -67,7 +69,7 @@ cd poKet-station
 ./scripts/fetch-llama.sh
 cmake -S native -B native/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DPOCKETSTATION_LLAMA_PIN=6122b566b0a93aac37d1c25f107333c39dd96b8a
+  -DPOCKETSTATION_LLAMA_PIN=03813c56e47f6cd7a9b9bc2ad8edcebed88ce342
 cmake --build native/build --target pocketstation-exec ggml-rpc-server -j2
 cargo build --release -p pocketstation-cli
 ```
@@ -138,9 +140,25 @@ pocketstation worker --bind 0.0.0.0 --port 50052 --threads 2 --allow-trusted-lan
 ```
 
 `--allow-trusted-lan` is mandatory for a non-loopback bind. The command prints
-a warning because the RPC channel is unauthenticated.
+a warning because the RPC channel is unauthenticated. On an untrusted network,
+use the SSH tunnel in [`security.md`](security.md) instead and keep the worker
+on loopback.
 
-On controller A, first check reachability, then plan, then run:
+On controller A, put the package's `bin` directory on `PATH`, then use the
+bundled helper (or the equivalent raw commands):
+
+```bash
+export PATH="$HOME/pocketstation/pocketstation-android-arm64/bin:$PATH"
+export MODEL="$HOME/models/model.gguf"
+export WORKERS="192.168.43.21:50052,192.168.43.22:50052"
+export MEMORY=2GiB CTX=512 TOKENS=32 PROMPT="Explain photosynthesis"
+
+./share/phone-demo.sh status
+./share/phone-demo.sh plan
+./share/phone-demo.sh run
+```
+
+If you do not have the helper, the raw commands are:
 
 ```bash
 pocketstation status --worker 192.168.43.21:50052 --worker 192.168.43.22:50052
@@ -163,11 +181,34 @@ claim compute participation without them.
 
 ## Three-phone demo
 
-Add `--worker 192.168.43.23:50052` to `status`, `plan` and `run`, and launch a
-third `pocketstation worker`. The planner supports up to 16 declared workers and
-rejects plans with fewer layers than workers. Four phones follow the same
-pattern. Model capacity must fit each phone's declared budget, not the sum of
-installed RAM.
+Add the third endpoint and launch a third worker; no other flag changes:
+
+```bash
+export WORKERS="192.168.43.21:50052,192.168.43.22:50052,192.168.43.23:50052"
+./share/phone-demo.sh status
+./share/phone-demo.sh plan
+./share/phone-demo.sh run
+```
+
+The planner supports up to 16 declared workers and rejects plans with fewer
+layers than workers. Four phones follow the same pattern. Model capacity must
+fit each phone's declared budget, not the sum of installed RAM.
+
+## SSH-tunnel variant
+
+For a network that is not fully trusted, keep workers on `127.0.0.1` and forward
+one local port per phone as described in [`security.md`](security.md). The
+controller then uses loopback endpoints:
+
+```bash
+export WORKERS="127.0.0.1:15052,127.0.0.1:15053,127.0.0.1:15054"
+./share/phone-demo.sh status
+./share/phone-demo.sh plan
+./share/phone-demo.sh run
+```
+
+The helper's `--allow-trusted-lan` flag is harmless for loopback endpoints; the
+SSH tunnel is what protects transit. It does not authenticate the RPC protocol.
 
 ## Stop workers and clean up
 

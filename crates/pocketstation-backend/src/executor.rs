@@ -2,7 +2,9 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pocketstation_core::{parse_backend_evidence, BackendEvidence, Endpoint};
@@ -22,6 +24,10 @@ pub struct InferenceRequest {
     pub tensor_split: Vec<f32>,
     pub timeout: Duration,
     pub baseline: bool,
+    /// Spawned worker PIDs, monitored so a worker crash aborts inference.
+    pub worker_pids: Vec<u32>,
+    /// Set by the CLI's Ctrl+C handler. Checked by the executor polling loop.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -106,34 +112,44 @@ pub fn run_inference(
     let mut child = command
         .spawn()
         .map_err(|error| BackendError::Spawn(format!("{}: {error}", backend.executor.display())))?;
-    let mut stdout_pipe = child
+    let stdout_pipe = child
         .stdout
         .take()
         .ok_or_else(|| BackendError::InvalidEvidence("executor stdout pipe missing".to_owned()))?;
-    let mut stderr_pipe = child
+    let stderr_pipe = child
         .stderr
         .take()
         .ok_or_else(|| BackendError::InvalidEvidence("executor stderr pipe missing".to_owned()))?;
 
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buffer);
-        buffer
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buffer);
-        buffer
-    });
+    let stdout_reader = std::thread::spawn(move || read_bounded(stdout_pipe, MAX_STDOUT_BYTES));
+    let stderr_reader = std::thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
 
     let status = loop {
+        if request
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            stop_child(&mut child);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(BackendError::Cancelled);
+        }
+        for pid in &request.worker_pids {
+            if !process_alive(*pid) {
+                stop_child(&mut child);
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(BackendError::WorkerLost { pid: *pid });
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if started.elapsed() >= request.timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let stderr = stderr_reader.join().unwrap_or_default();
+                    let stderr = stderr_reader.join().unwrap_or((Vec::new(), false)).0;
                     return Err(BackendError::Timeout {
                         seconds: request.timeout.as_secs(),
                         stderr_tail: tail(&String::from_utf8_lossy(&stderr), 12),
@@ -145,9 +161,23 @@ pub fn run_inference(
         }
     };
 
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let (stdout, stdout_truncated) = stdout_reader.join().unwrap_or_else(|_| (Vec::new(), false));
+    let (stderr_bytes, stderr_truncated) =
+        stderr_reader.join().unwrap_or_else(|_| (Vec::new(), false));
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    if stdout_truncated {
+        return Err(BackendError::OutputLimit {
+            stream: "stdout",
+            limit: MAX_STDOUT_BYTES,
+        });
+    }
+    if stderr_truncated {
+        return Err(BackendError::OutputLimit {
+            stream: "stderr",
+            limit: MAX_STDERR_BYTES,
+        });
+    }
     let duration = started.elapsed();
 
     if !status.success() {
@@ -170,6 +200,55 @@ pub fn run_inference(
         evidence,
         duration,
     })
+}
+
+const MAX_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STDERR_BYTES: u64 = 16 * 1024 * 1024;
+
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Drain a pipe without ever retaining more than `limit` bytes.
+fn read_bounded<R: Read>(mut reader: R, limit: u64) -> (Vec<u8>, bool) {
+    let mut collected = Vec::new();
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        total = total.saturating_add(read as u64);
+        let remaining = limit.saturating_sub(collected.len() as u64);
+        if remaining > 0 {
+            let take = usize::try_from(remaining.min(read as u64)).unwrap_or(0);
+            collected.extend_from_slice(&buffer[..take]);
+        }
+    }
+    (collected, total > limit)
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // Field 3 is the process state; zombies are no longer computing.
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .map(|state| state != "Z")
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 fn parse_marker<T: for<'de> Deserialize<'de>>(log: &str, marker: &str) -> Option<T> {
@@ -210,5 +289,106 @@ mod tests {
     #[test]
     fn escapes_binary_output_without_dropping_bytes() {
         assert_eq!(escape_bytes(b"ok\n\xca\x13\\"), "ok\\n\\xca\\x13\\\\");
+    }
+
+    #[test]
+    fn current_process_is_alive() {
+        assert!(process_alive(std::process::id()));
+    }
+
+    #[test]
+    fn bounded_reader_retains_only_the_limit() {
+        let (bytes, truncated) = read_bounded(&b"abcdef"[..], 3);
+        assert_eq!(bytes, b"abc");
+        assert!(truncated);
+        let (bytes, truncated) = read_bounded(&b"abc"[..], 3);
+        assert_eq!(bytes, b"abc");
+        assert!(!truncated);
+    }
+
+    #[cfg(unix)]
+    fn fake_backend(script: &str) -> (std::path::PathBuf, BackendPaths) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "pocketstation-executor-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).expect("temp backend");
+        let executor = root.join("pocketstation-exec");
+        std::fs::write(&executor, script).expect("script");
+        std::fs::set_permissions(&executor, std::fs::Permissions::from_mode(0o755))
+            .expect("exec bit");
+        let paths = BackendPaths {
+            executor: executor.clone(),
+            rpc_server: executor,
+            manifest: crate::BackendManifest {
+                schema: 1,
+                llama_pin: crate::EXPECTED_LLAMA_PIN.to_owned(),
+                llama_tag: crate::EXPECTED_LLAMA_TAG.to_owned(),
+                executor_sha256: String::new(),
+                rpc_server_sha256: String::new(),
+            },
+        };
+        (root, paths)
+    }
+
+    #[cfg(unix)]
+    fn request(cancel: Option<Arc<AtomicBool>>, workers: Vec<u32>) -> InferenceRequest {
+        InferenceRequest {
+            model: PathBuf::from("unused.gguf"),
+            prompt: "unused".to_owned(),
+            ctx: 8,
+            max_tokens: 1,
+            threads: 1,
+            endpoints: Vec::new(),
+            tensor_split: Vec::new(),
+            timeout: Duration::from_secs(10),
+            baseline: true,
+            worker_pids: workers,
+            cancel,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_kills_the_executor() {
+        let (root, backend) = fake_backend("#!/bin/sh\nexec sleep 5\n");
+        let flag = Arc::new(AtomicBool::new(false));
+        let trigger = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let result = run_inference(&backend, &request(Some(flag), Vec::new()));
+        assert!(matches!(result, Err(BackendError::Cancelled)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_exit_aborts_the_executor() {
+        let (root, backend) = fake_backend("#!/bin/sh\nexec sleep 5\n");
+        let mut worker = Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("spawn fake worker");
+        let pid = worker.id();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = worker.kill();
+            let _ = worker.wait();
+        });
+        let started = Instant::now();
+        let result = run_inference(&backend, &request(None, vec![pid]));
+        assert!(
+            matches!(result, Err(BackendError::WorkerLost { pid: lost }) if lost == pid),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        killer.join().expect("killer thread");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

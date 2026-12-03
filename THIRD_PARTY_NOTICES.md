@@ -6,7 +6,7 @@ Third-party components keep their own licenses and notices.
 ## llama.cpp and ggml (inference backend)
 
 - Upstream: <https://github.com/ggml-org/llama.cpp>
-- Pin: `6122b566b0a93aac37d1c25f107333c39dd96b8a` (release tag `b12249`)
+- Pin: `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (release tag `b12658`)
 - License: MIT
 - Copyright: the llama.cpp/ggml contributors, including Georgi Gerganov.
 - Boundary: built from an unmodified upstream checkout. Pocket Station adds a

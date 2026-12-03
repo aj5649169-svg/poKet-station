@@ -3,15 +3,16 @@
 #
 # This is a multiprocess host test. Both workers share physical RAM; it proves
 # protocol, placement, allocation and compute participation, not pooled phone
-# memory or phone performance.
+# memory or phone performance. Both F16 and F32 synthetic fixtures are tested;
+# neither fixture is a language model.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT}/target/release/pocketstation"
-MODEL="${ROOT}/fixtures/generated/tiny-pocket-f16.gguf"
 CTX="${CTX:-64}"
 TOKENS="${TOKENS:-8}"
 PROMPT="${PROMPT:-hello}"
+BASE_PORT="${BASE_PORT:-50052}"
 EVIDENCE="${ROOT}/target/evidence"
 mkdir -p "${EVIDENCE}"
 
@@ -19,26 +20,50 @@ if [[ ! -x "${BIN}" ]]; then
     echo "missing ${BIN}; run: cargo build --release" >&2
     exit 1
 fi
-if [[ ! -f "${MODEL}" ]]; then
-    "${ROOT}/scripts/gen-fixture.sh"
-fi
 
-"${BIN}" baseline --model "${MODEL}" --prompt "${PROMPT}" \
-    --ctx "${CTX}" --max-tokens "${TOKENS}" --json > "${EVIDENCE}/baseline.json"
+for precision in f16 f32; do
+    if [[ ! -f "${ROOT}/fixtures/generated/tiny-pocket-${precision}.gguf" ]]; then
+        "${ROOT}/scripts/gen-fixture.sh" --precision "${precision}"
+    fi
+done
 
-"${BIN}" run --model "${MODEL}" --prompt "${PROMPT}" \
-    --ctx "${CTX}" --max-tokens "${TOKENS}" \
-    --spawn-workers 2 --base-port "${BASE_PORT:-50052}" --json \
-    > "${EVIDENCE}/distributed.json"
+run_precision() {
+    local precision="$1"
+    local model="${ROOT}/fixtures/generated/tiny-pocket-${precision}.gguf"
+    local port="$2"
 
-python3 - <<'PY'
+    "${BIN}" baseline --model "${model}" --prompt "${PROMPT}" \
+        --ctx "${CTX}" --max-tokens "${TOKENS}" --json \
+        > "${EVIDENCE}/baseline-${precision}.json"
+
+    "${BIN}" run --model "${model}" --prompt "${PROMPT}" \
+        --ctx "${CTX}" --max-tokens "${TOKENS}" \
+        --spawn-workers 2 --base-port "${port}" --json \
+        > "${EVIDENCE}/distributed-${precision}.json"
+
+    "${BIN}" run --model "${model}" --prompt "${PROMPT}" \
+        --ctx "${CTX}" --max-tokens "${TOKENS}" \
+        --spawn-workers 3 --base-port "$((port + 30))" --json \
+        > "${EVIDENCE}/three-${precision}.json"
+
+    "${BIN}" benchmark --model "${model}" --prompt "${PROMPT}" \
+        --ctx "${CTX}" --max-tokens "${TOKENS}" --runs 3 \
+        --spawn-workers 2 --base-port "$((port + 10))" --json \
+        > "${EVIDENCE}/benchmark-${precision}.json"
+
+    python3 - "${precision}" "${EVIDENCE}" <<'PY'
 import json
 import sys
 
-with open("target/evidence/baseline.json", encoding="utf-8") as handle:
+precision, evidence = sys.argv[1], sys.argv[2]
+with open(f"{evidence}/baseline-{precision}.json", encoding="utf-8") as handle:
     baseline = json.load(handle)
-with open("target/evidence/distributed.json", encoding="utf-8") as handle:
+with open(f"{evidence}/distributed-{precision}.json", encoding="utf-8") as handle:
     distributed = json.load(handle)
+with open(f"{evidence}/three-{precision}.json", encoding="utf-8") as handle:
+    three = json.load(handle)
+with open(f"{evidence}/benchmark-{precision}.json", encoding="utf-8") as handle:
+    benchmark = json.load(handle)
 
 verification = distributed["verification"]
 workers = distributed["workers"]
@@ -53,26 +78,39 @@ assert baseline["output"]["sha256"] == distributed["output"]["sha256"], (
     baseline["output"]["sha256"],
     distributed["output"]["sha256"],
 )
-print(f"baseline output sha256: {baseline['output']['sha256']}")
-print(f"distributed output sha256: {distributed['output']['sha256']}")
+assert three["output"]["sha256"] == baseline["output"]["sha256"], three
+assert len([w for w in three["workers"] if w["allocated_bytes"] > 0]) >= 3, three["workers"]
+assert benchmark["runs"] == 3, benchmark
+assert benchmark["outputs_identical"] is True, benchmark
+assert benchmark["verification"]["status"] == "allocation_and_compute_verified", benchmark
+
+print(f"{precision}: baseline sha256 {baseline['output']['sha256']}")
+print(f"{precision}: distributed sha256 {distributed['output']['sha256']}")
 for worker in workers:
     print(
-        f"{worker['endpoint']}: allocated={worker['allocated_bytes']} B "
+        f"{precision}: {worker['endpoint']} allocated={worker['allocated_bytes']} B "
         f"graph_compute={worker['graph_compute_messages']} cpu_ms={worker['cpu_time_ms']}"
     )
-print("distributed test: PASS (allocation, compute traces and baseline equality)")
+print(f"{precision}: two-worker, three-worker and 3x benchmark: PASS")
 PY
+}
 
-"${BIN}" run --model "${MODEL}" --prompt "${PROMPT}" \
-    --ctx "${CTX}" --max-tokens "${TOKENS}" \
-    --spawn-workers 3 --base-port "${BASE_PORT:-50060}" --json \
-    > "${EVIDENCE}/three.json"
+run_precision f16 "${BASE_PORT}"
+run_precision f32 "$((BASE_PORT + 40))"
 
-python3 - <<'PY'
-import json
-with open("target/evidence/three.json", encoding="utf-8") as handle:
-    report = json.load(handle)
-workers = report["workers"]
-assert len([w for w in workers if w["allocated_bytes"] > 0]) >= 3, workers
-print("three-worker test: PASS")
-PY
+# A worker that disappears before inference must fail, not produce a report.
+if "${BIN}" run --model "${ROOT}/fixtures/generated/tiny-pocket-f16.gguf" \
+    --prompt "${PROMPT}" --ctx "${CTX}" --max-tokens "${TOKENS}" \
+    --worker 127.0.0.1:59998 --worker 127.0.0.1:59999 \
+    --allow-unverified-compute --timeout 15 \
+    > "${EVIDENCE}/unreachable-worker.log" 2>&1; then
+    echo "unreachable-worker test unexpectedly succeeded" >&2
+    exit 1
+fi
+if grep -q "allocation_and_compute_verified" "${EVIDENCE}/unreachable-worker.log"; then
+    echo "unreachable-worker test emitted a success report" >&2
+    exit 1
+fi
+echo "unreachable-worker failure path: PASS"
+
+echo "distributed test: PASS (F16 + F32, repeated runs, failure path)"
