@@ -10,7 +10,7 @@ use pocketstation_backend::{
     escape_bytes, hostinfo, run_inference, sha256_file, BackendError, BackendPaths, ExecutorMetric,
     InferenceRequest, WorkerSet, EXPECTED_LLAMA_PIN,
 };
-use pocketstation_core::plan::plan as build_plan;
+use pocketstation_core::plan::{plan as build_plan, MAX_WORKERS};
 use pocketstation_core::{Endpoint, GgufModel, ModelSummary, NodeBudget, PlanConfig, PlanInput};
 use sha2::{Digest, Sha256};
 
@@ -409,6 +409,11 @@ fn resolve_workers(config: &RunConfig) -> Result<(Vec<Endpoint>, bool), CommandE
                 "distributed execution needs at least two workers; use the baseline command for one device",
             ));
         }
+        if count > MAX_WORKERS {
+            return Err(CommandError::usage(format!(
+                "{count} workers exceed the supported maximum of {MAX_WORKERS}"
+            )));
+        }
         let mut endpoints = Vec::with_capacity(count);
         for index in 0..count {
             let port = u32::from(config.base_port)
@@ -428,6 +433,12 @@ fn resolve_workers(config: &RunConfig) -> Result<(Vec<Endpoint>, bool), CommandE
         return Err(CommandError::usage(
             "distributed execution needs at least two workers; use the baseline command for one device",
         ));
+    }
+    if endpoints.len() > MAX_WORKERS {
+        return Err(CommandError::usage(format!(
+            "{} workers exceed the supported maximum of {MAX_WORKERS}",
+            endpoints.len()
+        )));
     }
     if !config.allow_trusted_lan && endpoints.iter().any(|endpoint| !endpoint.is_loopback()) {
         return Err(CommandError::usage(
@@ -862,5 +873,44 @@ fn print_run(options: &CliOptions, report: &RunReport) {
     println!("backend pin: {}", EXPECTED_LLAMA_PIN);
     for note in &report.verification.notes {
         println!("note: {note}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> RunConfig {
+        RunConfig {
+            model: PathBuf::from("unused.gguf"),
+            prompt: "hello".to_owned(),
+            ctx: 64,
+            max_tokens: 8,
+            threads: 1,
+            workers: Vec::new(),
+            spawn_workers: None,
+            base_port: 50052,
+            tensor_split: None,
+            timeout: 10,
+            worker_logs: None,
+            allow_trusted_lan: false,
+            allow_unverified_compute: false,
+        }
+    }
+
+    #[test]
+    fn rejects_too_many_spawned_workers() {
+        let mut request = config();
+        request.spawn_workers = Some(MAX_WORKERS + 1);
+        assert!(resolve_workers(&request).is_err());
+    }
+
+    #[test]
+    fn rejects_too_many_manual_workers() {
+        let mut request = config();
+        request.workers = (0..=MAX_WORKERS)
+            .map(|index| format!("127.0.0.1:{}", 50052 + index))
+            .collect();
+        assert!(resolve_workers(&request).is_err());
     }
 }

@@ -40,7 +40,7 @@ greedy sampling.
 |---|---|
 | `cargo fmt --all -- --check` | PASS, no diff |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS, no warnings |
-| `cargo test --workspace --locked` | PASS: 12 backend + 2 CLI + 23 core = 37 passed, 0 failed |
+| `cargo test --workspace --locked` | PASS: 12 backend + 4 CLI + 23 core = 39 passed, 0 failed |
 | `cargo build --release --locked --workspace` | PASS |
 | `./scripts/build-backend.sh` | PASS: llama.cpp `b12658`, executor + `ggml-rpc-server`, manifest written |
 | `./scripts/test-distributed.sh` | PASS: F16 and F32, 2/3/4 workers, 3× benchmark, unreachable-worker, malformed-GGUF and insufficient-memory failures |

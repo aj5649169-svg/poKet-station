@@ -27,7 +27,7 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 | Gate | Status | Evidence |
 |---|---|---|
 | P0 real host distributed inference | PASS | F16 and F32: 2/3/4 workers with nonzero allocations and >=2 `GRAPH_COMPUTE` each; output equals baseline; see `docs/verification.md` |
-| P1 CLI/planner/failure handling | PASS | 23 core tests (2/3/4-node planning, shortages, overflow, context, duplicate/unaligned GGUF) and 12 backend tests (cancellation, timeout, worker loss, PID reuse, bounded pipes) |
+| P1 CLI/planner/failure handling | PASS | 23 core tests (2/3/4-node planning, shortages, overflow, context, duplicate/unaligned GGUF), 4 CLI tests (metric and worker-limit regressions) and 12 backend tests (cancellation, timeout, worker loss, PID reuse, bounded pipes) |
 | P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED; rebuilt after native hardening, package SHA-256 `4fe9f99...` |
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
 | P3 CI green on implementation SHA | PASS on Phase I `7a89ae2` | Run #4, Rust + Android + real-host jobs all green. Phase II run pending. |
@@ -70,14 +70,17 @@ jobs.
    `llama_batch_ext_add_token` index and output-logits call, reject zero
    `--tensor-split` values, and return `EXIT_EVAL` on token conversion or output
    write failure instead of emitting a partial success metric.
-7. Extended reports with `requested_tensor_split`, controller RSS and per-worker
+7. Enforced the planner's 16-worker bound in `run` for both spawned and manual
+   endpoints, so an operator cannot bypass planning limits by naming workers
+   directly.
+8. Extended reports with `requested_tensor_split`, controller RSS and per-worker
    RSS, while keeping backend allocation as the placement evidence. Worker RSS
    is captured before termination.
-8. Extended the real-host integration script to 2/3/4 workers for F16 and F32,
+9. Extended the real-host integration script to 2/3/4 workers for F16 and F32,
    requiring allocation, `GRAPH_COMPUTE`, RSS, controller RSS, identical output
    and requested-split length. Added malformed-GGUF and insufficient-memory
    integration checks.
-9. Researched and recorded exact upstream revisions, licenses, source paths and
+10. Researched and recorded exact upstream revisions, licenses, source paths and
    tradeoffs in `docs/research.md`. No alternative engine was adopted or copied.
 
 ## Verified findings
