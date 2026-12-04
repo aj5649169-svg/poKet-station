@@ -20,7 +20,7 @@ service or LittleBit Chat integration.
 | P1: Rust CLI, checked planner, explicit failure handling | **PASS** |
 | P2: Android ARM64 cross-build, ELF inspection, checksummed package | **PASS (build/inspection)** |
 | P2: Termux/physical-phone runtime | **NOT RUN** |
-| P3: CI green on the implementation commit | **PASS** — [run #6](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190210114), all three jobs and both artifacts |
+| P3: CI green on the implementation commit | **PASS** — [run #9](https://github.com/aj5649169-svg/poKet-station/actions/runs/47289762239), all three jobs and both artifacts |
 | P4: physical multi-phone, F16 capacity demonstration | **NOT RUN** |
 
 Headline host result: a 4-block synthetic fixture produced **byte-identical
@@ -226,7 +226,7 @@ docs/                          architecture, ADR, security, Termux, verification
 
 CI has independent Rust quality, F16/F32 host inference and Android ARM64 jobs:
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml). [Run
-#6](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190210114)
+#9](https://github.com/aj5649169-svg/poKet-station/actions/runs/47289762239)
 passed all three jobs and uploaded `pocketstation-host-evidence` and
 `pocketstation-android-arm64`. CI does not replace a phone test.
 

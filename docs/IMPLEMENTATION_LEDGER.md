@@ -17,8 +17,12 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
   [#7](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190994062)
   passed on documentation head `6f82cf4`.
 - Phase III base: `6f82cf47f0634a5cd40a3c0b0f7a66fcf4b45a88`.
-- Phase III Batch A: network instrumentation implemented and host-verified;
-  commit and CI run recorded below after push.
+- Phase III code checkpoint: `6edfc2345012888ed8ca152d81b60d4439b6b1dc`.
+- Phase III CI: run
+  [#9](https://github.com/aj5649169-svg/poKet-station/actions/runs/47289762239),
+  all three jobs passed on `6edfc23`. Run
+  [#8](https://github.com/aj5649169-svg/poKet-station/actions/runs/47289403907)
+  passed the same jobs on the preceding measured-network commit `84fc1ef`.
 - Backend: llama.cpp `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (tag `b12658`),
   MIT. The pin is outside the CVE-2026-137567 affected range.
 - Rust toolchain: 1.90.0; `Cargo.lock` committed; native manifest records both
@@ -39,7 +43,8 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
 | P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
-| Phase III-A network observability | HOST-VERIFIED, CI PENDING | 2/3/4 workers F16/F32, exact per-worker tx/rx and phase deltas; direct/instrumented overhead measured |
+| Phase III-A network observability | CI-VERIFIED | 2/3/4 workers F16/F32, exact per-worker tx/rx and phase deltas; direct/instrumented overhead measured; run #9 green |
+| Phase III-B tensor-aware planning | HOST-VERIFIED, CI-VERIFIED | Exact block/input/output accounting and controller-input rejection; 44 unit tests; run #9 green |
 
 ## Phase I completion fix
 
