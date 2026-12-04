@@ -118,74 +118,28 @@ struct ProxyShared {
 
 impl RpcProxySet {
     pub fn start(targets: &[Endpoint]) -> Result<Self, BackendError> {
-        let mut proxies = Vec::with_capacity(targets.len());
-        let mut shared_sets = Vec::with_capacity(targets.len());
-        let mut accept_threads = Vec::with_capacity(targets.len());
+        let mut set = Self {
+            proxies: Vec::with_capacity(targets.len()),
+            shared: Vec::with_capacity(targets.len()),
+            accept_threads: Vec::with_capacity(targets.len()),
+        };
         for target in targets {
-            let listener =
-                TcpListener::bind(("127.0.0.1", 0)).map_err(|source| BackendError::Io {
-                    path: PathBuf::from("127.0.0.1:0"),
-                    source,
-                })?;
-            listener
-                .set_nonblocking(true)
-                .map_err(|source| BackendError::Io {
-                    path: PathBuf::from("127.0.0.1:0"),
-                    source,
-                })?;
-            let port = listener
-                .local_addr()
-                .map_err(|source| BackendError::Io {
-                    path: PathBuf::from("127.0.0.1:0"),
-                    source,
-                })?
-                .port();
-            let listen = Endpoint {
-                host: "127.0.0.1".to_owned(),
-                port,
-            };
-            let stats = Arc::new(ProxyStats::default());
-            let shared = Arc::new(ProxyShared {
-                target: target.clone(),
-                stats: stats.clone(),
-                stop: Arc::new(AtomicBool::new(false)),
-                connections: Mutex::new(Vec::new()),
-                streams: Mutex::new(Vec::new()),
-                active_connections: AtomicU64::new(0),
-            });
-            accept_threads.push(spawn_accept_loop(listener, shared.clone()));
-            shared_sets.push(shared);
-            proxies.push(RpcProxy {
-                listen,
-                target: target.clone(),
-                stats,
-            });
+            match start_proxy(target) {
+                Ok((proxy, shared, thread)) => {
+                    set.proxies.push(proxy);
+                    set.shared.push(shared);
+                    set.accept_threads.push(thread);
+                }
+                Err(error) => {
+                    set.stop();
+                    return Err(error);
+                }
+            }
         }
-        Ok(Self {
-            proxies,
-            shared: shared_sets,
-            accept_threads,
-        })
+        Ok(set)
     }
 
-    pub fn proxies(&self) -> &[RpcProxy] {
-        &self.proxies
-    }
-
-    pub fn endpoints(&self) -> Vec<Endpoint> {
-        self.proxies
-            .iter()
-            .map(|proxy| proxy.listen.clone())
-            .collect()
-    }
-
-    pub fn snapshots(&self) -> Vec<ProxySnapshot> {
-        self.proxies.iter().map(RpcProxy::snapshot).collect()
-    }
-}
-
-impl Drop for RpcProxySet {
-    fn drop(&mut self) {
+    fn stop(&mut self) {
         for shared in &self.shared {
             shared.stop.store(true, Ordering::SeqCst);
             if let Ok(streams) = shared.streams.lock() {
@@ -208,6 +162,72 @@ impl Drop for RpcProxySet {
             }
         }
     }
+
+    pub fn proxies(&self) -> &[RpcProxy] {
+        &self.proxies
+    }
+
+    pub fn endpoints(&self) -> Vec<Endpoint> {
+        self.proxies
+            .iter()
+            .map(|proxy| proxy.listen.clone())
+            .collect()
+    }
+
+    pub fn snapshots(&self) -> Vec<ProxySnapshot> {
+        self.proxies.iter().map(RpcProxy::snapshot).collect()
+    }
+}
+
+impl Drop for RpcProxySet {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn start_proxy(
+    target: &Endpoint,
+) -> Result<(RpcProxy, Arc<ProxyShared>, JoinHandle<()>), BackendError> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|source| BackendError::Io {
+        path: PathBuf::from("127.0.0.1:0"),
+        source,
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|source| BackendError::Io {
+            path: PathBuf::from("127.0.0.1:0"),
+            source,
+        })?;
+    let port = listener
+        .local_addr()
+        .map_err(|source| BackendError::Io {
+            path: PathBuf::from("127.0.0.1:0"),
+            source,
+        })?
+        .port();
+    let listen = Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port,
+    };
+    let stats = Arc::new(ProxyStats::default());
+    let shared = Arc::new(ProxyShared {
+        target: target.clone(),
+        stats: stats.clone(),
+        stop: Arc::new(AtomicBool::new(false)),
+        connections: Mutex::new(Vec::new()),
+        streams: Mutex::new(Vec::new()),
+        active_connections: AtomicU64::new(0),
+    });
+    let thread = spawn_accept_loop(listener, shared.clone());
+    Ok((
+        RpcProxy {
+            listen,
+            target: target.clone(),
+            stats,
+        },
+        shared,
+        thread,
+    ))
 }
 
 fn spawn_accept_loop(listener: TcpListener, shared: Arc<ProxyShared>) -> JoinHandle<()> {
