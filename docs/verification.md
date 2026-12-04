@@ -40,16 +40,17 @@ greedy sampling.
 |---|---|
 | `cargo fmt --all -- --check` | PASS, no diff |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS, no warnings |
-| `cargo test --workspace --locked` | PASS: 12 backend + 4 CLI + 23 core = 39 passed, 0 failed |
+| `cargo test --workspace --locked` | PASS: 15 backend + 4 CLI + 25 core = 44 passed, 0 failed |
 | `cargo build --release --locked --workspace` | PASS |
 | `./scripts/build-backend.sh` | PASS: llama.cpp `b12658`, executor + `ggml-rpc-server`, manifest written |
-| `./scripts/test-distributed.sh` | PASS: F16 and F32, 2/3/4 workers, 3× benchmark, unreachable-worker, malformed-GGUF and insufficient-memory failures |
+| `./scripts/test-distributed.sh` | PASS: F16 and F32, 2/3/4 workers with exact network measurement, direct/instrumented comparison, 3× benchmark, unreachable-worker, malformed-GGUF and insufficient-memory failures |
 | `./scripts/build-android.sh` | PASS (Phase II native source): `b12658` cross-build, ELF inspection, package + SHA-256 |
 | `actionlint .github/workflows/ci.yml` | PASS |
 | GitHub Actions run [#2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063) | PASS on `0b36e25`: all three jobs |
 | GitHub Actions run [#4](https://github.com/aj5649169-svg/poKet-station/actions/runs/47185751886) | PASS on Phase I `7a89ae2`: Rust, Android and real-host jobs; fixed the backend toolchain-component failure |
 | GitHub Actions run [#5](https://github.com/aj5649169-svg/poKet-station/actions/runs/47189513716) | PASS on `bfe4ec5`: all three Phase II jobs, including the 4-worker integration |
 | GitHub Actions run [#6](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190210114) | PASS on Phase II `b0dcdfc`: all three jobs after the worker-bound change |
+| GitHub Actions run [#7](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190994062) | PASS on `6f82cf4`: Phase II documentation checkpoint |
 
 ### Host distributed results
 
@@ -137,15 +138,15 @@ conservative (it includes padding).
 - Dynamic dependencies: only `libm.so`, `libdl.so`, `libc.so` (Bionic system
   libraries). No `libc.so.6`, `libpthread.so.0`, `libgcc_s` or glibc linkage.
 - `libc++_shared.so` is not needed and is not packaged.
-- Package rebuilt after the Phase II executor hardening:
+- Package rebuilt after the Phase III phase-marker executor change:
   `dist/pocketstation-android-arm64.tar.gz`, SHA-256
-  `4fe9f99976dd84b620a88d72960e6757a45a7e8569514ee83fe82b85c1ddcd92`.
+  `8bd8dab68b4645bec01436fb00c419f621ab46c2951a23ff10fc747ca2a4962f`.
   It contains `bin/pocketstation`, `bin/pocketstation-exec`,
   `bin/ggml-rpc-server`, `backend-manifest.json`, `share/phone-demo.sh`,
   licenses and the Termux guide. The CLI verifies both bundled binaries and
   finds them by default after extraction.
-- The artifact was rebuilt and ELF-inspected after the Phase II native executor
-  hardening. No phone runtime claim is made.
+- The artifact was rebuilt and ELF-inspected after the Phase III native
+  executor changes (network phase markers). No phone runtime claim is made.
 
 ### Security verification
 
@@ -158,15 +159,67 @@ conservative (it includes padding).
 - `docs/security.md` documents an SSH tunnel that keeps the RPC listener on the
   phone's loopback interface. It was not exercised on physical phones here.
 
+## Phase III network measurement (Batch A)
+
+`run --measure-network` uses a loopback TCP relay per worker and native phase
+synchronization. The counts below are exact RPC payload bytes observed at the
+relay (controller to worker `tx`, worker to controller `rx`). They do not include
+TCP/IP, SSH or link-layer overhead. The fixture and settings are the same as the
+earlier rows (`hello`, ctx 64, 8 tokens, greedy).
+
+| Precision | Workers | TTFT ms | Decode tok/s | Total tx bytes | Total rx bytes | Per-worker tx bytes | Model-load tx bytes | Prefill tx bytes | Decode tx bytes |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| F16 | 2 | 7.08 | 410.41 | 598503 | 13984 | 380841; 217662 | 231512; 111416 | 63121; 18804 | 59924; 54620 |
+| F16 | 3 | 8.11 | 218.01 | 610083 | 16608 | 278415; 280383; 51285 | 154446; 154446; 34350 | 50441; 50471; 587 | 47244; 49182; 9734 |
+| F16 | 4 | 9.90 | 177.68 | 677385 | 21480 | 278415; 172997; 174688; 51285 | 154446; 77380; 77380; 34350 | 50441; 36265; 34522; 587 | 47244; 33068; 36502; 9734 |
+| F32 | 2 | 6.34 | 456.29 | 926567 | 13984 | 602025; 324542 | 452696; 218296 | 63121; 18804 | 59924; 54620 |
+| F32 | 3 | 7.51 | 331.96 | 938147 | 16608 | 425871; 427839; 84437 | 301902; 301902; 67502 | 50441; 50471; 587 | 47244; 49182; 9734 |
+| F32 | 4 | 11.09 | 248.36 | 1005449 | 21480 | 425871; 246725; 248416; 84437 | 301902; 151108; 151108; 50350 | 50441; 36265; 34522; 587 | 47244; 33068; 36502; 9734 |
+
+Every measured worker reported five phase deltas (`rpc_ready`, `model_loaded`,
+`context_ready`, `prefill_done`, `decode_done`), nonzero tx/rx, a successful
+relay connection and a native RPC setup time. Model-load transmit bytes track
+the effective allocation (for example F16 2 workers: 231512 B and 111416 B
+against 220201 B and 104858 B allocated), which is the expected one-time weight
+transfer plus protocol framing. Prefill and decode traffic are small for this
+four-block fixture but nonzero on every worker.
+
+### Instrumentation overhead
+
+Two-worker direct versus measured runs, same model, prompt and token limit:
+
+| Precision | Direct TTFT ms | Measured TTFT ms | Direct decode tok/s | Measured decode tok/s |
+|---|---:|---:|---:|---:|
+| F16 | 4.83 | 7.08 | 510.32 | 410.41 |
+| F32 | 5.18 | 6.34 | 468.45 | 456.29 |
+
+The measured path adds two loopback hops and five phase barriers. Single-run
+numbers on this 2-vCPU host are noisy and include the deliberate pause at each
+marker; treat this as instrumentation cost, not an inference optimization. The
+F16 fixture is tiny, so fixed overhead is proportionally large. Byte counts are
+unaffected by that timing noise.
+
+### Network measurement limitations
+
+- The relay measures application payload at the controller, not NIC counters.
+- It requires `--measure-network`; normal direct runs intentionally avoid the
+  extra relay and synchronization cost.
+- Phase attribution ends at `decode_done`; bytes used for teardown after that are
+  included in the total but not in a phase row.
+- Relay connections are independent TCP connections to the worker. The observed
+  connection count is reported, but the pinned RPC implementation decides how
+  many connections it opens.
+- No impairment, bandwidth limit or multi-device network test was performed.
+
 ## Acceptance gates
 
 | Gate | Status | Evidence |
 |---|---|---|
 | P0 real host distributed inference | **PASS** | One model, 2/3/4 workers, nonzero allocations, `GRAPH_COMPUTE` on every worker, F16 and F32 output equal to their baselines |
-| P1 CLI, planner, failure handling | **PASS** | `plan` 2/3/4-node tests, checked arithmetic, context/worker/manual-mode refusals, cancellation/timeout/worker-loss/PID-reuse tests, malformed GGUF, actionable errors and exit codes |
-| P2 Android ARM64 build + inspection | **PASS (build/inspection)** | NDK r27c cross-build after the Phase II executor changes, ELF checks, checksummed package, Termux guide and phone helper |
+| P1 CLI, planner, failure handling | **PASS** | `plan` 2/3/4-node tests, exact block/input/output accounting, checked arithmetic, controller-input rejection, context/worker/manual-mode refusals, cancellation/timeout/worker-loss/PID-reuse tests, malformed GGUF, actionable errors and exit codes |
+| P2 Android ARM64 build + inspection | **PASS (build/inspection)** | NDK r27c cross-build after the Phase III executor changes, ELF checks, checksummed package, Termux guide and phone helper |
 | P2 Termux/phone runtime | **NOT RUN** | No physical device or working Android runtime in this environment |
-| P3 configured CI green on implementation SHA | **PASS on Phase II checkpoint `b0dcdfc`** | Run #6 passed all three jobs; run #5 also passed on `bfe4ec5`. |
+| P3 configured CI green on implementation SHA | **PASS on Phase II checkpoint `b0dcdfc`** | Run #6 passed all three jobs; run #7 passed on Phase II docs `6f82cf4`. Phase III Batch A needs its own run. |
 | P4 physical multi-phone, F16 capacity demonstration | **NOT RUN** | No phones available; scripts and guide are ready, no result is claimed |
 
 ## What these results do and do not prove

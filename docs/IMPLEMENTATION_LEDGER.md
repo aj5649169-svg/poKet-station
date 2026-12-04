@@ -13,8 +13,12 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 - Phase II code checkpoint: `b0dcdfce7aeb8159ff1ec147bfe211cf06fa2da3`.
 - Phase II CI: run
   [#6](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190210114),
-  all three jobs passed on `b0dcdfc`. This ledger-only update sits on top of that
-  tested code commit.
+  all three jobs passed on `b0dcdfc`. Run
+  [#7](https://github.com/aj5649169-svg/poKet-station/actions/runs/47190994062)
+  passed on documentation head `6f82cf4`.
+- Phase III base: `6f82cf47f0634a5cd40a3c0b0f7a66fcf4b45a88`.
+- Phase III Batch A: network instrumentation implemented and host-verified;
+  commit and CI run recorded below after push.
 - Backend: llama.cpp `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (tag `b12658`),
   MIT. The pin is outside the CVE-2026-137567 affected range.
 - Rust toolchain: 1.90.0; `Cargo.lock` committed; native manifest records both
@@ -30,11 +34,12 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 | Gate | Status | Evidence |
 |---|---|---|
 | P0 real host distributed inference | PASS | F16 and F32: 2/3/4 workers with nonzero allocations and >=2 `GRAPH_COMPUTE` each; output equals baseline; see `docs/verification.md` |
-| P1 CLI/planner/failure handling | PASS | 23 core tests (2/3/4-node planning, shortages, overflow, context, duplicate/unaligned GGUF), 4 CLI tests (metric and worker-limit regressions) and 12 backend tests (cancellation, timeout, worker loss, PID reuse, bounded pipes) |
-| P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED; rebuilt after native hardening, package SHA-256 `4fe9f99...` |
+| P1 CLI/planner/failure handling | PASS | 25 core tests (2/3/4-node planning, exact block/input/output accounting, shortages, overflow, context, duplicate/unaligned GGUF), 4 CLI tests and 15 backend tests (network relay, phase sync, cancellation, timeout, worker loss, PID reuse, bounded pipes) |
+| P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED; rebuilt after Phase III native changes, package SHA-256 `8bd8dab...` |
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
 | P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
+| Phase III-A network observability | HOST-VERIFIED, CI PENDING | 2/3/4 workers F16/F32, exact per-worker tx/rx and phase deltas; direct/instrumented overhead measured |
 
 ## Phase I completion fix
 
@@ -86,6 +91,55 @@ jobs.
 10. Researched and recorded exact upstream revisions, licenses, source paths and
    tradeoffs in `docs/research.md`. No alternative engine was adopted or copied.
 
+## Phase III Batch A: network observability
+
+11. Added `network.rs`: a loopback-only, byte-transparent TCP relay per worker
+    with atomic tx/rx/connection/connect-time/error counters. It does not parse
+    or modify RPC messages and is dropped with the run, shutting down all
+    sockets and joining relay threads.
+12. Added native phase markers (`start`, `rpc_ready`, `model_loaded`,
+    `context_ready`, `prefill_done`, `decode_done`) and per-worker RPC setup
+    timings around `ggml_backend_rpc_add_server` (HELLO plus device
+    registration). `--phase-sync` pauses the executor at each marker so the
+    controller snapshots relay counters without cross-phase byte leakage.
+13. Added `run/benchmark --measure-network`. Reports now include per-worker
+    `rpc_endpoint`, exact tx/rx totals, connection count/time, errors, RPC setup
+    time and model-load/context/prefill/decode byte deltas with durations. When
+    disabled, reports explicitly state that network traffic was not measured.
+14. Extended the real-host integration test to run direct and instrumented
+    2-worker paths, instrumented 3/4-worker paths, and the 3x benchmark. It
+    asserts phase names/order, nonzero tx/rx for every worker and every phase,
+    exact output equality, and that phase sums do not exceed totals.
+
+Host measurements (fixture `hello`, ctx 64, 8 tokens, greedy):
+
+- F16 total tx: 598,503 B (2 workers), 610,083 B (3), 677,385 B (4).
+- F32 total tx: 926,567 B (2), 938,147 B (3), 1,005,449 B (4).
+- Model-load tx for F16 two workers: 231,512 B and 111,416 B against effective
+  allocations 220,201 B and 104,858 B.
+- Every measured worker produced five phase rows with nonzero tx/rx; prefill
+  and decode traffic were nonzero on all workers.
+- Direct vs measured two-worker TTFT/decode: F16 4.83 ms/510.32 tok/s versus
+  7.08 ms/410.41 tok/s; F32 5.18 ms/468.45 versus 6.34 ms/456.29. Single-run
+  numbers include five deliberate phase barriers and loopback relay cost.
+
+## Phase III Batch B: tensor-aware planning
+
+15. `ModelSummary` now carries exact padded bytes for each `blk.N` block,
+    token-embedding bytes and output/other non-block bytes. Malformed or
+    out-of-range block tensor names are rejected.
+16. The planner assigns input bytes to the controller, output bytes to the final
+    worker bucket, and exact per-block bytes to the worker that owns each block.
+    It rejects a controller that cannot hold the input tensors plus reserve.
+    Capacity apportionment remains average-block based, so it is conservative
+    for variable block sizes and is still only a request.
+17. The plan report exposes controller input bytes and output bytes; `ModelReport`
+    exposes the same split for inference reports.
+
+Planning remains `estimated_request`; effective placement is backend evidence.
+The pinned loader assigns `dev_input` to CPU and `dev_output` through the split
+bucket, as documented from `src/llama-model.cpp`.
+
 ## Verified findings
 
 - llama.cpp `b12658` exposes a remote CPU device through `ggml-rpc-server`,
@@ -132,10 +186,15 @@ Exact revisions and license findings are in `docs/research.md`:
 - No fault tolerance or replay: worker loss aborts the request. Manual remote
   workers still require `--allow-unverified-compute` because their logs are not
   available to the controller.
-- The planner still uses a uniform per-layer weight estimate and is explicitly a
-  request, not proof of placement. It does not model embedding/output tensors
-  separately.
+- The planner now accounts for exact `blk.N` tensor bytes, controller input
+  tensors and the final worker's output tensors. Capacity apportionment still
+  uses an average block size and is a request, not proof of placement; backend
+  repacking and free-memory-based split points can change effective allocation.
 - Host tests are multiprocess on one kernel and share physical RAM.
+- Network counts are RPC payload bytes at a loopback relay, not link-layer or
+  tunnel bytes. Measurement is opt-in and adds relay/phase-sync overhead.
+- The relay does not parse RPC or provide authentication/encryption; it is not a
+  secure transport.
 - RPC protocol version is checked by upstream HELLO during executor startup, not
   by `pocketstation status`; remote pin identity is not cryptographically proven.
 - The synthetic fixtures are not language models; their output is arbitrary bytes.
@@ -154,6 +213,9 @@ cargo build --release --locked --workspace
 ./scripts/gen-fixture.sh --precision f16
 ./scripts/gen-fixture.sh --precision f32
 ./scripts/test-distributed.sh
+./target/release/pocketstation run --spawn-workers 2 --measure-network \
+  --model fixtures/generated/tiny-pocket-f16.gguf --prompt hello \
+  --ctx 64 --max-tokens 8 --json
 ANDROID_NDK=/path/to/ndk ./scripts/build-android.sh
 ```
 

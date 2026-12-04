@@ -40,6 +40,8 @@ pub enum PlanError {
     },
     #[error("controller has {available} bytes but {reserve} bytes are reserved; reduce the reserve or free memory")]
     ControllerMemory { available: u64, reserve: u64 },
+    #[error("controller needs {required} bytes for input tensors and reserve but only {available} are available")]
+    ControllerWeights { available: u64, required: u64 },
     #[error("context {ctx} is outside 1..={limit} for this model")]
     InvalidContext { ctx: u64, limit: u64 },
     #[error("arithmetic overflow while computing {0}")]
@@ -132,6 +134,10 @@ pub struct Plan {
     pub weight_bytes_per_layer: u64,
     pub total_required_bytes: u64,
     pub total_usable_bytes: u64,
+    /// Input/token-embedding weights retained by the controller, as reported by
+    /// upstream `dev_input` placement.
+    pub controller_input_bytes: u64,
+    pub output_weight_bytes: u64,
     pub requested_tensor_split: Vec<f32>,
     pub controller_available_bytes: u64,
     pub controller_reserve_bytes: u64,
@@ -171,15 +177,43 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
         .model
         .kv_bytes_per_layer(input.config.ctx_tokens)
         .map_err(|_| PlanError::Overflow("KV cache bytes"))?;
-    let weights_per_layer = input
-        .model
-        .weight_bytes
-        .checked_add(u64::from(input.model.block_count) - 1)
+    let block_count = u64::from(input.model.block_count);
+    let block_weights = if input.model.block_weight_bytes.len() == input.model.block_count as usize
+    {
+        input.model.block_weight_bytes.clone()
+    } else {
+        let average = input
+            .model
+            .weight_bytes
+            .checked_add(block_count - 1)
+            .ok_or(PlanError::Overflow("per-layer weight estimate"))?
+            / block_count;
+        vec![average; input.model.block_count as usize]
+    };
+    let block_weight_total = block_weights
+        .iter()
+        .try_fold(0u64, |total, bytes| total.checked_add(*bytes))
+        .ok_or(PlanError::Overflow("total block weights"))?;
+    let weights_per_layer = block_weight_total
+        .checked_add(block_count - 1)
         .ok_or(PlanError::Overflow("per-layer weight estimate"))?
-        / u64::from(input.model.block_count);
+        / block_count;
     let bytes_per_layer = weights_per_layer
         .checked_add(kv_bytes_per_layer)
         .ok_or(PlanError::Overflow("per-layer memory estimate"))?;
+    let controller_required = input
+        .controller_reserve_bytes
+        .checked_add(input.model.input_weight_bytes)
+        .ok_or(PlanError::Overflow("controller input requirement"))?;
+    if input.controller_available_bytes < controller_required {
+        return Err(PlanError::ControllerWeights {
+            available: input.controller_available_bytes,
+            required: controller_required,
+        });
+    }
+    let worker_weight_total = block_weight_total
+        .checked_add(input.model.output_weight_bytes)
+        .ok_or(PlanError::Overflow("worker weight total"))?;
     if bytes_per_layer == 0 {
         return Err(PlanError::Overflow("per-layer memory estimate"));
     }
@@ -221,8 +255,8 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
         .iter()
         .try_fold(0u128, |total, value| total.checked_add(u128::from(*value)))
         .ok_or(PlanError::Overflow("cluster layer capacity"))?;
-    let block_count = u128::from(input.model.block_count);
-    if total_capacity < block_count {
+    let block_count_u128 = u128::from(input.model.block_count);
+    if total_capacity < block_count_u128 {
         let available = total_capacity
             .checked_mul(u128::from(bytes_per_layer))
             .and_then(|v| {
@@ -231,10 +265,10 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
                 )
             })
             .ok_or(PlanError::Overflow("cluster capacity"))?;
-        let required = u128::from(input.model.weight_bytes)
+        let required = u128::from(worker_weight_total)
             .checked_add(
                 u128::from(kv_bytes_per_layer)
-                    .checked_mul(block_count)
+                    .checked_mul(block_count_u128)
                     .ok_or(PlanError::Overflow("cluster KV requirement"))?,
             )
             .ok_or(PlanError::Overflow("cluster requirement"))?;
@@ -254,7 +288,7 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
     let mut remainders = Vec::with_capacity(capacity.len());
     let mut assigned_total = 0u128;
     for &cap in &capacity {
-        let numerator = block_count
+        let numerator = block_count_u128
             .checked_mul(u128::from(cap))
             .ok_or(PlanError::Overflow("layer apportionment"))?;
         let base = numerator / sum_capacity;
@@ -266,7 +300,7 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
             .checked_add(base)
             .ok_or(PlanError::Overflow("assigned layer total"))?;
     }
-    let mut remaining = block_count
+    let mut remaining = block_count_u128
         .checked_sub(assigned_total)
         .ok_or(PlanError::Overflow("apportionment remainder"))?;
     while remaining > 0 {
@@ -308,9 +342,23 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
         let end_exclusive = start
             .checked_add(layers)
             .ok_or(PlanError::Overflow("layer range"))?;
-        let assigned_weight_bytes = weights_per_layer
-            .checked_mul(u64::from(layers))
-            .ok_or(PlanError::Overflow("assigned weight bytes"))?;
+        let mut assigned_block_bytes = 0u64;
+        for block in start..end_exclusive {
+            assigned_block_bytes = assigned_block_bytes
+                .checked_add(
+                    *block_weights
+                        .get(block as usize)
+                        .ok_or(PlanError::Overflow("block weight index"))?,
+                )
+                .ok_or(PlanError::Overflow("assigned weight bytes"))?;
+        }
+        let assigned_weight_bytes = assigned_block_bytes
+            .checked_add(if end_exclusive == input.model.block_count {
+                input.model.output_weight_bytes
+            } else {
+                0
+            })
+            .ok_or(PlanError::Overflow("assigned output weights"))?;
         let kv_bytes = kv_bytes_per_layer
             .checked_mul(u64::from(layers))
             .ok_or(PlanError::Overflow("assigned KV bytes"))?;
@@ -366,6 +414,8 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
         weight_bytes_per_layer: weights_per_layer,
         total_required_bytes,
         total_usable_bytes,
+        controller_input_bytes: input.model.input_weight_bytes,
+        output_weight_bytes: input.model.output_weight_bytes,
         requested_tensor_split: split,
         controller_available_bytes: input.controller_available_bytes,
         controller_reserve_bytes: input.controller_reserve_bytes,
@@ -374,6 +424,7 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
         notes: vec![
             "Capacity is a point-in-time estimate after reserves and caps; it is not installed RAM.",
             "Layer ranges are a request. llama.cpp chooses effective placement from worker-reported free memory.",
+            "Input/token-embedding weights are assigned to the controller because upstream keeps the input layer on the CPU; output tensors are assigned to the final worker bucket.",
             "A plan is not evidence of allocation. The run command requires backend allocation and compute evidence.",
             "FP16 KV cache is assumed; quantized or sliding-window KV caches are not modelled.",
         ],
@@ -399,6 +450,9 @@ mod tests {
             file_type: Some(1),
             tensor_count: 20,
             weight_bytes: 4 * 1024 * 1024,
+            block_weight_bytes: vec![896 * 1024; 4],
+            input_weight_bytes: 256 * 1024,
+            output_weight_bytes: 256 * 1024,
             file_bytes: 4 * 1024 * 1024,
             precision: PrecisionSummary {
                 f32_tensors: 0,
@@ -498,7 +552,7 @@ mod tests {
             model: model(),
             controller_available_bytes: 1 << 30,
             controller_reserve_bytes: 0,
-            nodes: vec![node("a:1", 2 << 20), node("b:2", 2 << 20)],
+            nodes: vec![node("a:1", 1 << 20), node("b:2", 1 << 20)],
             config: config(),
         };
         assert!(matches!(
@@ -534,6 +588,9 @@ mod tests {
     fn rejects_overflowing_weight_estimate() {
         let mut huge = model();
         huge.weight_bytes = u64::MAX;
+        huge.block_weight_bytes = vec![u64::MAX; 4];
+        huge.input_weight_bytes = 0;
+        huge.output_weight_bytes = 0;
         let input = PlanInput {
             model: huge,
             controller_available_bytes: 1 << 30,
@@ -559,6 +616,41 @@ mod tests {
         assert!(matches!(
             plan(&input),
             Err(PlanError::InvalidContext { .. })
+        ));
+    }
+
+    #[test]
+    fn uses_exact_block_weights_and_keeps_input_on_controller() {
+        let mut model = model();
+        model.block_weight_bytes = vec![1 << 20, 1 << 20, 1 << 20, 5 << 20];
+        model.input_weight_bytes = 2 << 20;
+        model.output_weight_bytes = 1 << 20;
+        model.weight_bytes = 10 << 20;
+        let input = PlanInput {
+            model,
+            controller_available_bytes: 8 << 20,
+            controller_reserve_bytes: 0,
+            nodes: vec![node("a:1", 8 << 20), node("b:2", 8 << 20)],
+            config: config(),
+        };
+        let result = plan(&input).unwrap();
+        assert_eq!(result.controller_input_bytes, 2 << 20);
+        assert_eq!(result.nodes[0].assigned_weight_bytes, 2 << 20);
+        assert_eq!(result.nodes[1].assigned_weight_bytes, 7 << 20);
+    }
+
+    #[test]
+    fn rejects_controller_without_input_tensor_memory() {
+        let input = PlanInput {
+            model: model(),
+            controller_available_bytes: 64 << 10,
+            controller_reserve_bytes: 0,
+            nodes: vec![node("a:1", 16 << 20), node("b:2", 16 << 20)],
+            config: config(),
+        };
+        assert!(matches!(
+            plan(&input),
+            Err(PlanError::ControllerWeights { .. })
         ));
     }
 

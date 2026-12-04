@@ -187,6 +187,13 @@ pub struct ModelSummary {
     /// Padded descriptor size of all tensor payloads. This is a conservative
     /// estimate of resident weight bytes, not a measurement of allocation.
     pub weight_bytes: u64,
+    /// Exact padded payload bytes for each `blk.N` transformer block.
+    pub block_weight_bytes: Vec<u64>,
+    /// Token embedding tensors; upstream keeps the input layer on the CPU.
+    pub input_weight_bytes: u64,
+    /// Output tensors, including output norm; upstream assigns these through
+    /// the layer split (normally the final device bucket).
+    pub output_weight_bytes: u64,
     pub file_bytes: u64,
     pub precision: PrecisionSummary,
 }
@@ -474,6 +481,50 @@ impl GgufModel {
             ));
         }
 
+        let mut block_weight_bytes = vec![
+            0u64;
+            usize::try_from(block_count)
+                .map_err(|_| GgufError::Overflow("block count"))?
+        ];
+        let mut input_weight_bytes = 0u64;
+        let mut block_weight_total = 0u64;
+        for tensor in &self.tensors {
+            if let Some(rest) = tensor.name.strip_prefix("blk.") {
+                let (index, _) = rest.split_once('.').ok_or_else(|| {
+                    GgufError::InvalidMetadata(format!(
+                        "tensor {:?} has a malformed block name",
+                        tensor.name
+                    ))
+                })?;
+                let index = index.parse::<usize>().map_err(|_| {
+                    GgufError::InvalidMetadata(format!(
+                        "tensor {:?} has a non-numeric block index",
+                        tensor.name
+                    ))
+                })?;
+                let slot = block_weight_bytes.get_mut(index).ok_or_else(|| {
+                    GgufError::InvalidMetadata(format!(
+                        "tensor {:?} references block {index} outside 0..{block_count}",
+                        tensor.name
+                    ))
+                })?;
+                *slot = slot
+                    .checked_add(tensor.byte_len)
+                    .ok_or(GgufError::Overflow("block tensor bytes"))?;
+                block_weight_total = block_weight_total
+                    .checked_add(tensor.byte_len)
+                    .ok_or(GgufError::Overflow("block tensor total"))?;
+            } else if tensor.name.starts_with("token_embd.") {
+                input_weight_bytes = input_weight_bytes
+                    .checked_add(tensor.byte_len)
+                    .ok_or(GgufError::Overflow("input tensor bytes"))?;
+            }
+        }
+        let output_weight_bytes = weight_bytes
+            .checked_sub(input_weight_bytes)
+            .and_then(|v| v.checked_sub(block_weight_total))
+            .ok_or(GgufError::Overflow("output tensor bytes"))?;
+
         let mut f32_tensors = 0;
         let mut f16_tensors = 0;
         let mut quantized_tensors = 0;
@@ -513,6 +564,9 @@ impl GgufModel {
             file_type,
             tensor_count: self.tensors.len(),
             weight_bytes,
+            block_weight_bytes,
+            input_weight_bytes,
+            output_weight_bytes,
             file_bytes: self.file_bytes,
             precision: PrecisionSummary {
                 f32_tensors,

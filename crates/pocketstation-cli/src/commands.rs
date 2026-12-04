@@ -8,15 +8,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pocketstation_backend::{
     escape_bytes, hostinfo, run_inference, sha256_file, BackendError, BackendPaths, ExecutorMetric,
-    InferenceRequest, WorkerSet, EXPECTED_LLAMA_PIN,
+    InferenceRequest, PhaseRecord, RpcProxySet, RpcSetup, WorkerSet, EXPECTED_LLAMA_PIN,
 };
 use pocketstation_core::plan::{plan as build_plan, MAX_WORKERS};
 use pocketstation_core::{Endpoint, GgufModel, ModelSummary, NodeBudget, PlanConfig, PlanInput};
 use sha2::{Digest, Sha256};
 
 use crate::report::{
-    BenchmarkReport, MetricReport, ModelReport, OutputReport, PromptReport, RunReport,
-    VerificationReport, WorkerReport,
+    BenchmarkReport, MetricReport, ModelReport, NetworkPhaseReport, OutputReport, PromptReport,
+    RunReport, VerificationReport, WorkerNetworkReport, WorkerReport,
 };
 use crate::{BaselineArgs, BenchmarkArgs, CommandError, PlanArgs, RunArgs, StatusArgs, WorkerArgs};
 
@@ -300,7 +300,10 @@ pub fn plan(options: &CliOptions, args: PlanArgs) -> Result<(), CommandError> {
     }
 
     println!("model bytes: {}", result.model_bytes);
-    println!("weight bytes: {}", result.weight_bytes);
+    println!(
+        "weight bytes: {} (controller input {}, worker output {})",
+        result.weight_bytes, result.controller_input_bytes, result.output_weight_bytes
+    );
     println!(
         "layers: {} at ctx {}; estimated weight/layer {} B; FP16 KV/layer {} B",
         result.block_count,
@@ -349,6 +352,7 @@ struct RunConfig {
     worker_logs: Option<PathBuf>,
     allow_trusted_lan: bool,
     allow_unverified_compute: bool,
+    measure_network: bool,
 }
 
 impl From<&RunArgs> for RunConfig {
@@ -367,6 +371,7 @@ impl From<&RunArgs> for RunConfig {
             worker_logs: args.worker_logs.clone(),
             allow_trusted_lan: args.allow_trusted_lan,
             allow_unverified_compute: args.allow_unverified_compute,
+            measure_network: args.measure_network,
         }
     }
 }
@@ -387,6 +392,7 @@ impl From<&BenchmarkArgs> for RunConfig {
             worker_logs: args.worker_logs.clone(),
             allow_trusted_lan: args.allow_trusted_lan,
             allow_unverified_compute: args.allow_unverified_compute,
+            measure_network: args.measure_network,
         }
     }
 }
@@ -489,6 +495,68 @@ fn temp_log_dir() -> PathBuf {
     std::env::temp_dir().join(format!("pocketstation-{}-{nanos}", std::process::id()))
 }
 
+fn network_report(
+    phases: &[PhaseRecord],
+    index: usize,
+    rpc_setup: &[RpcSetup],
+    proxy_endpoint: &str,
+) -> Option<WorkerNetworkReport> {
+    let samples: Vec<(&str, u64, pocketstation_backend::ProxySnapshot)> = phases
+        .iter()
+        .filter_map(|phase| {
+            phase
+                .proxies
+                .get(index)
+                .map(|snapshot| (phase.phase.as_str(), phase.elapsed_us, *snapshot))
+        })
+        .collect();
+    if samples.len() < 2 {
+        return None;
+    }
+    let first = samples[0].2;
+    let last = samples[samples.len() - 1].2;
+    let total = first.delta(last);
+    let mut phase_reports = Vec::with_capacity(samples.len() - 1);
+    for window in samples.windows(2) {
+        let (_, previous_us, previous) = window[0];
+        let (name, current_us, current) = window[1];
+        let delta = previous.delta(current);
+        let duration_us = current_us.saturating_sub(previous_us);
+        let seconds = duration_us as f64 / 1_000_000.0;
+        phase_reports.push(NetworkPhaseReport {
+            phase: name.to_owned(),
+            duration_ms: duration_us as f64 / 1000.0,
+            tx_bytes: delta.tx_bytes,
+            rx_bytes: delta.rx_bytes,
+            total_bytes: delta.total_bytes(),
+            tx_bytes_per_second: if seconds > 0.0 {
+                delta.tx_bytes as f64 / seconds
+            } else {
+                0.0
+            },
+            rx_bytes_per_second: if seconds > 0.0 {
+                delta.rx_bytes as f64 / seconds
+            } else {
+                0.0
+            },
+        });
+    }
+    Some(WorkerNetworkReport {
+        proxy_endpoint: proxy_endpoint.to_owned(),
+        tx_bytes: total.tx_bytes,
+        rx_bytes: total.rx_bytes,
+        total_bytes: total.total_bytes(),
+        connections: total.connections,
+        connect_ms: total.connect_us as f64 / 1000.0,
+        errors: total.errors,
+        rpc_setup_ms: rpc_setup
+            .iter()
+            .find(|setup| setup.index as usize == index)
+            .map(|setup| setup.elapsed_us as f64 / 1000.0),
+        phases: phase_reports,
+    })
+}
+
 fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, CommandError> {
     let backend = backend(options)?;
     let (_summary, model_report) = load_model(&config.model)?;
@@ -504,6 +572,24 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
     } else {
         None
     };
+    let proxy_set = if config.measure_network {
+        Some(RpcProxySet::start(&endpoints).map_err(map_backend)?)
+    } else {
+        None
+    };
+    let rpc_endpoints = proxy_set
+        .as_ref()
+        .map(RpcProxySet::endpoints)
+        .unwrap_or_else(|| endpoints.clone());
+    let proxy_stats = proxy_set
+        .as_ref()
+        .map(|set| {
+            set.proxies()
+                .iter()
+                .map(|proxy| proxy.stats.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let cpu_before = workers.as_ref().map(WorkerSet::cpu_ticks);
     let worker_identities = workers
         .as_ref()
@@ -521,12 +607,14 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         ctx: config.ctx,
         max_tokens: config.max_tokens,
         threads: config.threads,
-        endpoints: endpoints.clone(),
+        endpoints: rpc_endpoints.clone(),
         tensor_split: split.clone(),
         timeout: Duration::from_secs(config.timeout.max(1)),
         baseline: false,
         worker_identities,
         cancel: Some(options.cancelled.clone()),
+        proxies: proxy_stats,
+        phase_sync: config.measure_network,
     };
 
     let output = match run_inference(&backend, &request) {
@@ -563,7 +651,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
 
     let mut worker_reports = Vec::with_capacity(endpoints.len());
     for (index, endpoint) in endpoints.iter().enumerate() {
-        let needle = endpoint.to_string();
+        let needle = rpc_endpoints[index].to_string();
         let allocated_bytes = output
             .evidence
             .model_buffers
@@ -590,7 +678,17 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
             _ => None,
         };
         worker_reports.push(WorkerReport {
-            endpoint: needle,
+            endpoint: endpoint.to_string(),
+            rpc_endpoint: if config.measure_network {
+                Some(needle.clone())
+            } else {
+                None
+            },
+            network: if config.measure_network {
+                network_report(&output.phases, index, &output.rpc_setup, &needle)
+            } else {
+                None
+            },
             allocated_bytes,
             graph_compute_messages,
             cpu_time_ms,
@@ -658,6 +756,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         },
         ctx: config.ctx,
         max_tokens: config.max_tokens,
+        network_measurement: config.measure_network,
         requested_tensor_split: split.clone(),
         controller_rss_bytes: hostinfo::process_rss_bytes(std::process::id()),
         output: OutputReport {
@@ -679,6 +778,11 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
             notes: vec![
                 "Multiprocess host runs share physical RAM; this is not pooled phone memory.".to_owned(),
                 "Allocations are reported by the pinned llama.cpp loader; they are not RSS measurements.".to_owned(),
+                if config.measure_network {
+                    "Network bytes are exact payload counts from a loopback relay; phase boundaries are synchronized native markers.".to_owned()
+                } else {
+                    "Network traffic was not measured; pass --measure-network to count RPC payload bytes.".to_owned()
+                },
                 if compute_verified {
                     "Each spawned worker logged at least one GRAPH_COMPUTE command.".to_owned()
                 } else {
@@ -705,6 +809,8 @@ pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandE
         baseline: true,
         worker_identities: Vec::new(),
         cancel: Some(options.cancelled.clone()),
+        proxies: Vec::new(),
+        phase_sync: false,
     };
     let output = run_inference(&backend, &request).map_err(map_backend)?;
     validate_executor_metric(&output.metric)?;
@@ -718,6 +824,7 @@ pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandE
         },
         ctx: args.ctx,
         max_tokens: args.max_tokens,
+        network_measurement: false,
         requested_tensor_split: Vec::new(),
         controller_rss_bytes: hostinfo::process_rss_bytes(std::process::id()),
         output: OutputReport {
@@ -860,6 +967,28 @@ fn print_run(options: &CliOptions, report: &RunReport) {
                     .unwrap_or_else(|| "unknown".to_owned()),
                 worker.log_path.as_deref().unwrap_or("remote")
             );
+            if let Some(network) = &worker.network {
+                println!(
+                    "    rpc via {}: tx={} B rx={} B total={} B connections={} connect={:.2} ms setup={} errors={}",
+                    network.proxy_endpoint,
+                    network.tx_bytes,
+                    network.rx_bytes,
+                    network.total_bytes,
+                    network.connections,
+                    network.connect_ms,
+                    network
+                        .rpc_setup_ms
+                        .map(|value| format!("{value:.2} ms"))
+                        .unwrap_or_else(|| "unknown".to_owned()),
+                    network.errors
+                );
+                for phase in &network.phases {
+                    println!(
+                        "      {} {:.2} ms tx={} B rx={} B",
+                        phase.phase, phase.duration_ms, phase.tx_bytes, phase.rx_bytes
+                    );
+                }
+            }
         }
     }
     println!("verification: {}", report.verification.status);
@@ -895,6 +1024,7 @@ mod tests {
             worker_logs: None,
             allow_trusted_lan: false,
             allow_unverified_compute: false,
+            measure_network: false,
         }
     }
 

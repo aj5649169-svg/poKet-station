@@ -54,6 +54,11 @@ the pinned server as hardened or authenticated.
   duplicate targets are rejected.
 - **No shell invocation**: workers and the executor are spawned with an argv
   array, never a concatenated shell string.
+- **Loopback-only measurement relay**: `--measure-network` binds an ephemeral
+  `127.0.0.1` listener per worker and forwards to the configured endpoint. It
+  is byte-transparent, does not parse protocol messages, and does not
+  authenticate or encrypt the RPC data plane. It is a diagnostic, not a
+  security boundary.
 - **No remote paths or commands in RPC**: the worker accepts a bind address and
   port only; the executor takes a local model path from the controller.
 - **Bounded control plane**: at most 16 planned workers, a bounded readiness

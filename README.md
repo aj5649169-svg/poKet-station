@@ -114,6 +114,11 @@ pocketstation run --spawn-workers 2 --base-port 50052 \
 pocketstation benchmark --spawn-workers 2 --runs 3 \
   --model fixtures/generated/tiny-pocket-f16.gguf \
   --prompt "hello" --ctx 64 --max-tokens 8
+
+# Exact RPC payload bytes and phase deltas through a loopback relay.
+pocketstation run --spawn-workers 2 --base-port 50052 \
+  --model fixtures/generated/tiny-pocket-f16.gguf \
+  --prompt "hello" --ctx 64 --max-tokens 8 --measure-network --json
 ```
 
 Run the integration test:
@@ -124,10 +129,11 @@ Run the integration test:
 
 It fails unless every spawned worker reports allocation and `GRAPH_COMPUTE`,
 and distributed output equals the baseline byte-for-byte. It runs two-, three-
-and four-worker sessions plus a 3× repeated benchmark for both the F16 and F32
-fixtures, then checks that unreachable workers, a truncated GGUF and an
-insufficient-memory plan fail instead of producing a report. Host workers share
-physical RAM; this is labelled `multiprocess_host`, not pooled phone memory.
+and four-worker sessions with exact per-worker RPC byte counts plus a 3×
+repeated benchmark for both the F16 and F32 fixtures, then checks that
+unreachable workers, a truncated GGUF and an insufficient-memory plan fail
+instead of producing a report. Host workers share physical RAM; this is labelled
+`multiprocess_host`, not pooled phone memory.
 
 ## Commands
 
@@ -142,8 +148,14 @@ pocketstation benchmark  --model FILE --prompt TEXT --spawn-workers N [--runs N]
 
 `status` checks TCP reachability only; it does not authenticate a peer or verify
 the RPC protocol. `plan` reads real GGUF metadata and treats worker memory as an
-operator-declared, point-in-time estimate. `run` refuses to report success
-without evidence.
+operator-declared, point-in-time estimate. It accounts for exact per-block tensor
+bytes, controller-held input tensors and final-worker output tensors; the result
+is still a requested placement, not backend allocation. `run` refuses to report success
+without evidence. `run --measure-network` inserts a loopback byte relay and
+synchronized native phase markers; it reports exact per-worker transmit/receive
+bytes for RPC setup, model distribution, context allocation, prefill and decode,
+plus proxy connection time and native RPC registration time. The relay is
+byte-transparent and does not authenticate or encrypt the pinned RPC channel.
 
 Global options: `--backend-dir DIR`, `--allow-unverified-backend` (development
 only), `--json`.
@@ -190,6 +202,9 @@ Read [`docs/security.md`](docs/security.md) before using phones.
 - No transparent shared memory; devices contribute storage and compute.
 - No recovery, request replay, discovery, RPC encryption/authentication or GPU
   offload. Worker loss fails the request; it is not retried.
+- `--measure-network` adds a loopback relay and phase synchronization. Its
+  overhead is measured but not zero, and its byte counts are RPC payload bytes,
+  not link-layer, TLS or SSH tunnel overhead.
 - No physical-device performance, thermal or capacity result.
 - The synthetic fixture is not a language model; its output is arbitrary bytes.
 - Model weights are not distributed by this repository. Review the license of

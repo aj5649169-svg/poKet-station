@@ -71,18 +71,27 @@ The Rust planner in `crates/pocketstation-core/src/plan.rs` produces a
 For a GGUF with `B` blocks, `H_kv` KV heads, head dimension `D`, context `C`:
 
 ```
-weight bytes        = sum of padded tensor payload sizes from GGUF descriptors
-weights per layer   = ceil(weight_bytes / B)            (conservative)
-KV bytes per layer  = 2 (K,V) * C * H_kv * D * 2 bytes  (FP16 assumption)
-node requirement    = scratch + assigned_weights + assigned_KV
+block bytes[i]      = sum of padded blk.i.* tensor payloads
+input bytes         = token_embd.* tensor payloads        (controller CPU)
+output bytes        = all remaining non-block tensors     (final worker bucket)
+KV bytes per layer  = 2 (K,V) * C * H_kv * D * 2 bytes     (FP16 assumption)
+node requirement    = scratch + sum(assigned block bytes)
+                      + assigned_KV + (output bytes if final node)
 node usable         = min(observed_or_declared, optional_cap) - reserve
+controller required = reserve + input bytes
 ```
 
+This follows the pinned loader: `dev_input` is always the CPU device, while
+`dev_output` uses the split bucket. The planner does not pretend that embedding
+and output tensors are spread over every layer. Layer-count apportionment still
+uses an average block size for capacity, then checks every node against its
+exact assigned block sum, so a variable-size block cannot silently overcommit.
+
 A plan is rejected when any worker has no usable memory, the cluster cannot
-cover all layers, the context exceeds the model's trained context, or arithmetic
-overflows. Controller memory is checked against its own reserve. Worker memory
-is operator-declared in `plan`; it is a point-in-time estimate, not trusted
-telemetry.
+cover all layers, the controller cannot hold the input layer plus reserve, the
+context exceeds the model's trained context, or arithmetic overflows. Worker
+memory is operator-declared in `plan`; it is a point-in-time estimate, not
+trusted telemetry.
 
 The backend may repack tensors at load time, so `assigned_weight_bytes` is an
 estimate. Actual allocation is read from llama.cpp's `model buffer size` lines
@@ -137,6 +146,37 @@ Host multiprocess tests share physical RAM and are labelled
 `multiprocess_host`. Manual phone runs are labelled `manual_workers`; the
 controller cannot read phone logs, so their compute trace is reported as not
 observed unless the operator supplies it separately.
+
+## Network measurement
+
+`run --measure-network` keeps the pinned RPC protocol unchanged but places a
+byte-transparent TCP relay between the executor and each worker:
+
+```
+executor -> 127.0.0.1:<ephemeral> relay -> worker HOST:PORT
+```
+
+The relay binds loopback only, sets `TCP_NODELAY`, forwards bytes without parsing
+or modifying them, and counts exact bytes in each direction. Its own upstream
+connection time and error count are recorded separately. The native executor
+emits phase markers at `start`, `rpc_ready`, `model_loaded`, `context_ready`,
+`prefill_done` and `decode_done`. In measurement mode it waits for one byte from
+the controller at each marker, so the controller snapshots relay counters while
+no RPC traffic can cross the phase boundary. The resulting deltas are:
+
+| Phase | Meaning |
+|---|---|
+| `rpc_ready` | RPC registration/HELLO and initial control traffic |
+| `model_loaded` | Tensor/model distribution to worker buffers |
+| `context_ready` | Context and KV-cache allocation traffic |
+| `prefill_done` | Prompt graph/activation traffic |
+| `decode_done` | Per-token graph/activation traffic |
+
+Counts are RPC payload bytes at the relay. They exclude TCP/IP, SSH, TLS and
+link-layer overhead. The relay is diagnostic, not a security boundary: the raw
+worker endpoint is still unauthenticated and the relay does not add encryption.
+Without `--measure-network`, no relay or phase synchronization is used and the
+report records that traffic was not measured.
 
 ## Backend boundary
 

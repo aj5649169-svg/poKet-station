@@ -1,8 +1,8 @@
 //! Run the native executor and capture bounded evidence.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +11,7 @@ use pocketstation_core::{parse_backend_evidence, BackendEvidence, Endpoint};
 use serde::{Deserialize, Serialize};
 
 use crate::hostinfo;
+use crate::network::{ProxySnapshot, ProxyStats};
 use crate::paths::{BackendError, BackendPaths};
 use crate::process::{configure_child_lifetime, tail};
 
@@ -46,6 +47,10 @@ pub struct InferenceRequest {
     pub worker_identities: Vec<WorkerIdentity>,
     /// Set by the CLI's Ctrl+C handler. Checked by the executor polling loop.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// When non-empty, phase markers snapshot these proxy counters. The
+    /// executor also acknowledges each marker before continuing.
+    pub proxies: Vec<Arc<ProxyStats>>,
+    pub phase_sync: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -72,6 +77,25 @@ pub struct DeviceReport {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PhaseMarker {
+    pub phase: String,
+    pub elapsed_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PhaseRecord {
+    pub phase: String,
+    pub elapsed_us: u64,
+    pub proxies: Vec<ProxySnapshot>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RpcSetup {
+    pub index: u32,
+    pub elapsed_us: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutorOutput {
     pub stdout: Vec<u8>,
@@ -79,6 +103,8 @@ pub struct ExecutorOutput {
     pub metric: ExecutorMetric,
     pub devices: Vec<DeviceReport>,
     pub evidence: BackendEvidence,
+    pub phases: Vec<PhaseRecord>,
+    pub rpc_setup: Vec<RpcSetup>,
     pub duration: Duration,
 }
 
@@ -103,8 +129,16 @@ pub fn run_inference(
         .arg("--max-tokens")
         .arg(request.max_tokens.to_string())
         .arg("--threads")
-        .arg(request.threads.to_string())
-        .stdin(Stdio::null())
+        .arg(request.threads.to_string());
+    if request.phase_sync {
+        command.arg("--phase-sync");
+    }
+    command
+        .stdin(if request.phase_sync {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if request.baseline {
@@ -142,9 +176,32 @@ pub fn run_inference(
             "executor stderr pipe missing".to_owned(),
         ));
     };
+    let stdin_pipe = if request.phase_sync {
+        match child.stdin.take() {
+            Some(pipe) => Some(pipe),
+            None => {
+                stop_child(&mut child);
+                return Err(BackendError::InvalidEvidence(
+                    "executor stdin pipe missing".to_owned(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
 
     let stdout_reader = std::thread::spawn(move || read_bounded(stdout_pipe, MAX_STDOUT_BYTES));
-    let stderr_reader = std::thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
+    let proxies = request.proxies.clone();
+    let phase_sync = request.phase_sync;
+    let stderr_reader = std::thread::spawn(move || {
+        read_stderr_bounded(
+            stderr_pipe,
+            stdin_pipe,
+            proxies,
+            phase_sync,
+            MAX_STDERR_BYTES,
+        )
+    });
 
     let status = loop {
         if request
@@ -171,7 +228,10 @@ pub fn run_inference(
                 if started.elapsed() >= request.timeout {
                     stop_child(&mut child);
                     let _ = stdout_reader.join();
-                    let stderr = stderr_reader.join().unwrap_or((Vec::new(), false)).0;
+                    let stderr = stderr_reader
+                        .join()
+                        .unwrap_or((Vec::new(), false, Vec::new()))
+                        .0;
                     return Err(BackendError::Timeout {
                         seconds: request.timeout.as_secs(),
                         stderr_tail: tail(&String::from_utf8_lossy(&stderr), 12),
@@ -189,8 +249,9 @@ pub fn run_inference(
     };
 
     let (stdout, stdout_truncated) = stdout_reader.join().unwrap_or_else(|_| (Vec::new(), false));
-    let (stderr_bytes, stderr_truncated) =
-        stderr_reader.join().unwrap_or_else(|_| (Vec::new(), false));
+    let (stderr_bytes, stderr_truncated, phases) = stderr_reader
+        .join()
+        .unwrap_or_else(|_| (Vec::new(), false, Vec::new()));
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     if stdout_truncated {
@@ -217,6 +278,7 @@ pub fn run_inference(
     let metric = parse_marker::<ExecutorMetric>(&stderr, "POCKETSTATION_METRIC")
         .ok_or_else(|| BackendError::InvalidEvidence("missing POCKETSTATION_METRIC".to_owned()))?;
     let devices = parse_marker_lines::<DeviceReport>(&stderr, "POCKETSTATION_DEVICE");
+    let rpc_setup = parse_marker_lines::<RpcSetup>(&stderr, "POCKETSTATION_RPC_SETUP");
     let evidence = parse_backend_evidence(&stderr);
 
     Ok(ExecutorOutput {
@@ -225,6 +287,8 @@ pub fn run_inference(
         metric,
         devices,
         evidence,
+        phases,
+        rpc_setup,
         duration,
     })
 }
@@ -257,6 +321,60 @@ fn read_bounded<R: Read>(mut reader: R, limit: u64) -> (Vec<u8>, bool) {
         }
     }
     (collected, total > limit)
+}
+
+/// Read stderr without retaining more than `limit` bytes. Phase markers are
+/// handled as they arrive: snapshot every worker proxy and, in synchronized
+/// mode, release the executor so no RPC bytes cross the phase boundary.
+fn read_stderr_bounded<R: Read>(
+    reader: R,
+    mut stdin: Option<ChildStdin>,
+    proxies: Vec<Arc<ProxyStats>>,
+    phase_sync: bool,
+    limit: u64,
+) -> (Vec<u8>, bool, Vec<PhaseRecord>) {
+    let mut reader = BufReader::new(reader);
+    let mut collected = Vec::new();
+    let mut phases = Vec::new();
+    let mut total = 0u64;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        total = total.saturating_add(line.len() as u64);
+        let remaining = limit.saturating_sub(collected.len() as u64);
+        if remaining > 0 {
+            let take = usize::try_from(remaining.min(line.len() as u64)).unwrap_or(0);
+            collected.extend_from_slice(&line[..take]);
+        }
+        let text = String::from_utf8_lossy(&line);
+        if let Some(marker) = text
+            .trim_end()
+            .strip_prefix("POCKETSTATION_PHASE ")
+            .and_then(|rest| serde_json::from_str::<PhaseMarker>(rest).ok())
+        {
+            phases.push(PhaseRecord {
+                phase: marker.phase,
+                elapsed_us: marker.elapsed_us,
+                proxies: proxies.iter().map(|stats| stats.snapshot()).collect(),
+            });
+            if phase_sync {
+                if let Some(pipe) = stdin.as_mut() {
+                    if pipe.write_all(b"1").and_then(|_| pipe.flush()).is_err() {
+                        // Closing stdin makes the executor's fgetc return EOF,
+                        // so it proceeds instead of blocking forever.
+                        stdin = None;
+                    }
+                }
+            }
+        }
+    }
+    (collected, total > limit, phases)
 }
 
 fn process_alive(worker: &WorkerIdentity) -> bool {
@@ -391,6 +509,8 @@ mod tests {
             baseline: true,
             worker_identities: workers.into_iter().map(WorkerIdentity::capture).collect(),
             cancel,
+            proxies: Vec::new(),
+            phase_sync: false,
         }
     }
 
@@ -424,6 +544,24 @@ mod tests {
             "{result:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase_sync_releases_the_executor_after_snapshotting() {
+        let (root, backend) = fake_backend(
+            "#!/bin/sh\n\
+             printf 'POCKETSTATION_PHASE {\"phase\":\"start\",\"elapsed_us\":1}\n' >&2\n\
+             dd bs=1 count=1 of=/dev/null 2>/dev/null\n\
+             printf 'POCKETSTATION_METRIC {\"schema\":1,\"backend\":\"llama.cpp\",\"backend_pin\":\"test\",\"ttft_us\":1,\"total_us\":2,\"prompt_tokens\":1,\"output_tokens\":1,\"ctx\":8,\"max_tokens\":1,\"model_size_bytes\":1,\"model_params\":1}\n' >&2\n",
+        );
+        let mut synced = request(None, Vec::new());
+        synced.phase_sync = true;
+        let output = run_inference(&backend, &synced).expect("synced run");
+        assert_eq!(output.phases.len(), 1);
+        assert_eq!(output.phases[0].phase, "start");
+        assert!(output.phases[0].proxies.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

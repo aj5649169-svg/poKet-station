@@ -6,13 +6,15 @@
 
 pub mod executor;
 pub mod hostinfo;
+pub mod network;
 pub mod paths;
 pub mod process;
 
 pub use executor::{
     escape_bytes, run_inference, DeviceReport, ExecutorMetric, ExecutorOutput, InferenceRequest,
-    WorkerIdentity,
+    PhaseRecord, RpcSetup, WorkerIdentity,
 };
+pub use network::{ProxySnapshot, ProxyStats, RpcProxy, RpcProxySet};
 pub use paths::{
     manifest_for_paths, sha256_file, BackendError, BackendManifest, BackendPaths,
     EXPECTED_LLAMA_PIN, EXPECTED_LLAMA_TAG,

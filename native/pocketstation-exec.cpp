@@ -47,7 +47,24 @@ struct Args {
     std::vector<std::string> rpc;
     std::vector<float> tensor_split;
     bool baseline = false;
+    bool phase_sync = false;
 };
+
+bool g_phase_sync = false;
+
+void emit_phase(const char * phase, int64_t start_us) {
+    const int64_t elapsed_us = ggml_time_us() - start_us;
+    std::fprintf(stderr, "POCKETSTATION_PHASE {\"phase\":\"%s\",\"elapsed_us\":%lld}\n",
+        phase, static_cast<long long>(elapsed_us));
+    std::fflush(stderr);
+    if (g_phase_sync) {
+        // The controller snapshots proxy counters at the marker and then sends
+        // one byte. EOF means the controller is gone; do not block forever.
+        if (std::fgetc(stdin) == EOF) {
+            g_phase_sync = false;
+        }
+    }
+}
 
 void usage(const char * argv0) {
     std::fprintf(stderr,
@@ -62,6 +79,7 @@ void usage(const char * argv0) {
         "  --rpc HOST:PORT        register one RPC worker (repeatable)\n"
         "  --tensor-split CSV     relative per-RPC-device weights, e.g. 1,1\n"
         "  --baseline             run on the local CPU only, no RPC devices\n"
+        "  --phase-sync           wait for a controller ack at each phase marker\n"
         "  --version              print build identity and exit\n",
         argv0);
 }
@@ -128,6 +146,8 @@ bool parse_args(int argc, char ** argv, Args & args) {
             }
         } else if (arg == "--baseline") {
             args.baseline = true;
+        } else if (arg == "--phase-sync") {
+            args.phase_sync = true;
         } else if (arg == "--version") {
             std::printf("pocketstation-exec %s (llama.cpp pin %s)\n", POCKETSTATION_VERSION, POCKETSTATION_LLAMA_PIN);
             std::exit(0);
@@ -192,11 +212,17 @@ int main(int argc, char ** argv) {
         return EXIT_USAGE;
     }
 
+    const int64_t process_start_us = ggml_time_us();
+    g_phase_sync = args.phase_sync;
+    emit_phase("start", process_start_us);
+
     llama_backend_init();
 
     std::vector<ggml_backend_reg_t> registrations;
     std::vector<ggml_backend_dev_t> devices;
-    for (const std::string & endpoint : args.rpc) {
+    for (size_t rpc_index = 0; rpc_index < args.rpc.size(); ++rpc_index) {
+        const std::string & endpoint = args.rpc[rpc_index];
+        const int64_t rpc_start_us = ggml_time_us();
         ggml_backend_reg_t registration = ggml_backend_rpc_add_server(endpoint.c_str());
         if (registration == nullptr) {
             std::fprintf(stderr,
@@ -215,8 +241,12 @@ int main(int argc, char ** argv) {
         for (size_t index = 0; index < device_count; ++index) {
             devices.push_back(ggml_backend_reg_dev_get(registration, index));
         }
+        std::fprintf(stderr,
+            "POCKETSTATION_RPC_SETUP {\"index\":%zu,\"elapsed_us\":%lld}\n",
+            rpc_index, static_cast<long long>(ggml_time_us() - rpc_start_us));
         registrations.push_back(registration);
     }
+    emit_phase("rpc_ready", process_start_us);
     if (!args.rpc.empty() && devices.empty()) {
         std::fprintf(stderr, "pocketstation-exec: no RPC devices registered\n");
         llama_backend_free();
@@ -254,6 +284,8 @@ int main(int argc, char ** argv) {
         llama_backend_free();
         return EXIT_MODEL;
     }
+
+    emit_phase("model_loaded", process_start_us);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int n_prompt = -llama_tokenize(vocab, args.prompt.data(), args.prompt.size(), nullptr, 0, true, true);
@@ -299,6 +331,7 @@ int main(int argc, char ** argv) {
     sampler_params.no_perf = false;
     llama_sampler * sampler = llama_sampler_chain_init(sampler_params);
     llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+    emit_phase("context_ready", process_start_us);
 
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
     if (batch == nullptr || !batch_set_tokens(batch, prompt_tokens.data(), n_prompt, 0)) {
@@ -339,10 +372,12 @@ int main(int argc, char ** argv) {
             return EXIT_EVAL;
         }
         n_tokens = 1;
+        emit_phase("prefill_done", process_start_us);
     }
 
     const int64_t start_us = ggml_time_us();
     int64_t ttft_us = -1;
+    bool prefill_done = llama_model_has_encoder(model) != 0;
     int32_t decoded = 0;
     const int32_t limit = n_prompt + args.max_tokens;
 
@@ -355,6 +390,10 @@ int main(int argc, char ** argv) {
             llama_model_free(model);
             llama_backend_free();
             return EXIT_EVAL;
+        }
+        if (!prefill_done) {
+            emit_phase("prefill_done", process_start_us);
+            prefill_done = true;
         }
         n_pos += n_tokens;
         const llama_token token = llama_sampler_sample(sampler, ctx, -1);
@@ -401,6 +440,7 @@ int main(int argc, char ** argv) {
         n_tokens = 1;
     }
     const int64_t total_us = ggml_time_us() - start_us;
+    emit_phase("decode_done", process_start_us);
     std::fputc('\n', stdout);
     std::fflush(stdout);
 

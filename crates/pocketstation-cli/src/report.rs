@@ -14,6 +14,9 @@ pub struct ModelReport {
     pub head_count_kv: u64,
     pub context_length: u64,
     pub weight_bytes: u64,
+    pub input_weight_bytes: u64,
+    pub output_weight_bytes: u64,
+    pub block_weight_bytes: Vec<u64>,
     pub precision: String,
     pub tensor_count: usize,
 }
@@ -30,6 +33,9 @@ impl ModelReport {
             head_count_kv: summary.head_count_kv,
             context_length: summary.context_length,
             weight_bytes: summary.weight_bytes,
+            input_weight_bytes: summary.input_weight_bytes,
+            output_weight_bytes: summary.output_weight_bytes,
+            block_weight_bytes: summary.block_weight_bytes.clone(),
             precision: format!("{:?}", summary.precision.dominant),
             tensor_count: summary.tensor_count,
         }
@@ -90,8 +96,39 @@ impl MetricReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct NetworkPhaseReport {
+    pub phase: String,
+    pub duration_ms: f64,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub total_bytes: u64,
+    /// Application-payload rate through the loopback measurement proxy.
+    pub tx_bytes_per_second: f64,
+    pub rx_bytes_per_second: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerNetworkReport {
+    /// Endpoint the pinned executor registered (loopback measurement proxy).
+    pub proxy_endpoint: String,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub total_bytes: u64,
+    pub connections: u64,
+    pub connect_ms: f64,
+    pub errors: u64,
+    /// Duration of the native RPC registration/HELLO call for this worker.
+    pub rpc_setup_ms: Option<f64>,
+    pub phases: Vec<NetworkPhaseReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct WorkerReport {
     pub endpoint: String,
+    /// Loopback proxy endpoint used only when network measurement is enabled.
+    pub rpc_endpoint: Option<String>,
+    /// Exact byte counts from the loopback relay, including phase deltas.
+    pub network: Option<WorkerNetworkReport>,
     /// Model buffer bytes reported by the backend loader for this endpoint.
     pub allocated_bytes: u64,
     /// `None` when the controller did not have the worker's log.
@@ -118,6 +155,9 @@ pub struct RunReport {
     pub prompt: PromptReport,
     pub ctx: u32,
     pub max_tokens: u32,
+    /// True only when every distributed connection went through the byte relay
+    /// and phase-synchronized native markers.
+    pub network_measurement: bool,
     /// Split requested from the controller; effective placement is reported
     /// per worker through backend allocation evidence.
     pub requested_tensor_split: Vec<f32>,

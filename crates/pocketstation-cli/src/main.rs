@@ -147,6 +147,10 @@ struct RunArgs {
     /// Accept allocation evidence without remote compute traces (remote phones).
     #[arg(long)]
     allow_unverified_compute: bool,
+    /// Relay each RPC connection through a loopback byte counter and pause the
+    /// executor at phase markers so model, prefill and decode traffic are exact.
+    #[arg(long)]
+    measure_network: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -177,6 +181,9 @@ struct BenchmarkArgs {
     allow_trusted_lan: bool,
     #[arg(long)]
     allow_unverified_compute: bool,
+    /// Measure exact RPC payload bytes and phase deltas through a loopback relay.
+    #[arg(long)]
+    measure_network: bool,
     #[arg(long, default_value_t = 3)]
     runs: usize,
 }

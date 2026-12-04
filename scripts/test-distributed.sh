@@ -39,21 +39,26 @@ run_precision() {
     "${BIN}" run --model "${model}" --prompt "${PROMPT}" \
         --ctx "${CTX}" --max-tokens "${TOKENS}" \
         --spawn-workers 2 --base-port "${port}" --json \
+        > "${EVIDENCE}/direct-${precision}.json"
+
+    "${BIN}" run --model "${model}" --prompt "${PROMPT}" \
+        --ctx "${CTX}" --max-tokens "${TOKENS}" \
+        --spawn-workers 2 --base-port "$((port + 5))" --measure-network --json \
         > "${EVIDENCE}/distributed-${precision}.json"
 
     "${BIN}" run --model "${model}" --prompt "${PROMPT}" \
         --ctx "${CTX}" --max-tokens "${TOKENS}" \
-        --spawn-workers 3 --base-port "$((port + 30))" --json \
+        --spawn-workers 3 --base-port "$((port + 30))" --measure-network --json \
         > "${EVIDENCE}/three-${precision}.json"
 
     "${BIN}" run --model "${model}" --prompt "${PROMPT}" \
         --ctx "${CTX}" --max-tokens "${TOKENS}" \
-        --spawn-workers 4 --base-port "$((port + 50))" --json \
+        --spawn-workers 4 --base-port "$((port + 50))" --measure-network --json \
         > "${EVIDENCE}/four-${precision}.json"
 
     "${BIN}" benchmark --model "${model}" --prompt "${PROMPT}" \
         --ctx "${CTX}" --max-tokens "${TOKENS}" --runs 3 \
-        --spawn-workers 2 --base-port "$((port + 10))" --json \
+        --spawn-workers 2 --base-port "$((port + 10))" --measure-network --json \
         > "${EVIDENCE}/benchmark-${precision}.json"
 
     python3 - "${precision}" "${EVIDENCE}" <<'PY'
@@ -63,6 +68,8 @@ import sys
 precision, evidence = sys.argv[1], sys.argv[2]
 with open(f"{evidence}/baseline-{precision}.json", encoding="utf-8") as handle:
     baseline = json.load(handle)
+with open(f"{evidence}/direct-{precision}.json", encoding="utf-8") as handle:
+    direct = json.load(handle)
 with open(f"{evidence}/distributed-{precision}.json", encoding="utf-8") as handle:
     distributed = json.load(handle)
 with open(f"{evidence}/three-{precision}.json", encoding="utf-8") as handle:
@@ -88,6 +95,26 @@ assert baseline["output"]["sha256"] == distributed["output"]["sha256"], (
     baseline["output"]["sha256"],
     distributed["output"]["sha256"],
 )
+assert baseline["output"]["sha256"] == direct["output"]["sha256"], direct
+assert distributed["network_measurement"] is True, distributed
+assert direct["network_measurement"] is False, direct
+for report in (distributed, three, four):
+    assert report["network_measurement"] is True, report
+    for worker in report["workers"]:
+        network = worker["network"]
+        assert network is not None, worker
+        assert network["tx_bytes"] > 0 and network["rx_bytes"] > 0, network
+        names = [phase["phase"] for phase in network["phases"]]
+        assert names == ["rpc_ready", "model_loaded", "context_ready", "prefill_done", "decode_done"], names
+        assert sum(phase["tx_bytes"] for phase in network["phases"]) <= network["tx_bytes"], network
+        assert sum(phase["rx_bytes"] for phase in network["phases"]) <= network["rx_bytes"], network
+        model_phase = network["phases"][1]
+        prefill_phase = network["phases"][3]
+        decode_phase = network["phases"][4]
+        assert model_phase["tx_bytes"] > 0, model_phase
+        assert prefill_phase["tx_bytes"] > 0, prefill_phase
+        assert decode_phase["tx_bytes"] > 0, decode_phase
+        assert network["rpc_setup_ms"] is not None, network
 assert three["output"]["sha256"] == baseline["output"]["sha256"], three
 assert len([w for w in three["workers"] if w["allocated_bytes"] > 0]) >= 3, three["workers"]
 assert len([w for w in three["workers"] if (w["graph_compute_messages"] or 0) > 0]) >= 3, three["workers"]
@@ -100,12 +127,26 @@ assert benchmark["verification"]["status"] == "allocation_and_compute_verified",
 
 print(f"{precision}: baseline sha256 {baseline['output']['sha256']}")
 print(f"{precision}: distributed sha256 {distributed['output']['sha256']}")
+print(
+    f"{precision}: direct ttft={direct['metrics']['ttft_ms']:.2f} ms "
+    f"decode={direct['metrics']['decode_tokens_per_second']:.2f} tok/s; "
+    f"instrumented ttft={distributed['metrics']['ttft_ms']:.2f} ms "
+    f"decode={distributed['metrics']['decode_tokens_per_second']:.2f} tok/s"
+)
 for worker in workers:
+    network = worker["network"]
     print(
         f"{precision}: {worker['endpoint']} allocated={worker['allocated_bytes']} B "
-        f"graph_compute={worker['graph_compute_messages']} cpu_ms={worker['cpu_time_ms']}"
+        f"graph_compute={worker['graph_compute_messages']} cpu_ms={worker['cpu_time_ms']} "
+        f"tx={network['tx_bytes']} B rx={network['rx_bytes']} B "
+        f"rpc_setup={network['rpc_setup_ms']:.2f} ms"
     )
-print(f"{precision}: two-, three- and four-worker and 3x benchmark: PASS")
+    for phase in network["phases"]:
+        print(
+            f"  {phase['phase']}: {phase['duration_ms']:.2f} ms "
+            f"tx={phase['tx_bytes']} B rx={phase['rx_bytes']} B"
+        )
+print(f"{precision}: two-, three- and four-worker network measurement and 3x benchmark: PASS")
 PY
 }
 

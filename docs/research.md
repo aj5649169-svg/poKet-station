@@ -55,6 +55,43 @@ Android/Termux CPU path.
   requested split. The controller records allocation per endpoint and must not
   present the requested split as effective placement.
 
+## RPC network path (Phase III)
+
+Re-inspected at the same pin (`03813c56e`):
+
+- `ggml/src/ggml-rpc/ggml-rpc.cpp`: `rpc_dispatcher::start()` calls
+  `socket_t::connect()` and then `negotiate_hello()`, which sends
+  `RPC_CMD_HELLO` (command 14) and checks major/minor protocol versions before
+  any tensor or graph command.
+- Model transfer uses `RPC_CMD_SET_TENSOR`; `ggml_backend_rpc_set_tensor_async`
+  copies the payload into an `rpc_writer` and calls
+  `dispatcher->send_async(RPC_CMD_SET_TENSOR, ...)`. The comment explicitly says
+  the caller may reuse the source data after return, so the writer copy is
+  intentional.
+- Graph execution serializes the graph and sends `RPC_CMD_GRAPH_COMPUTE`; graph
+  caching can replace it with `RPC_CMD_GRAPH_RECOMPUTE`. The protocol has no
+  per-command byte counter, socket statistic callback or phase label.
+- `get_dispatcher()` caches dispatchers by endpoint using a `weak_ptr`, and
+  `ggml_backend_rpc_add_server()` caches registrations by endpoint. This does not
+  expose traffic totals and does not make connection lifetime a stable metric.
+- `transport.cpp`: `socket_t` is a plain TCP socket with `send_data`/`recv_data`;
+  there is no TLS or authentication layer.
+
+Consequence: exact traffic must be observed outside the protocol. Pocket
+Station's loopback relay counts bytes at the socket boundary without parsing or
+changing the RPC messages. The relay is intentionally not a security control.
+
+Placement evidence from `src/llama-model.cpp` (`load_tensors`): `dev_input` is
+assigned to the CPU device with the comment that offloading the input layer has
+little benefit; repeating blocks are assigned by `upper_bound` over the
+normalized split points; `dev_output = get_layer_buft_list(n_layer_all)` assigns
+the output bucket. Tensor creation uses `dev_input` for input tensors,
+`dev_output` for output tensors and the per-block device for `blk.N` tensors.
+This is why the planner now separates token-embedding, exact per-block and
+output bytes instead of dividing the whole weight file by the block count.
+Effective placement can still differ because the split points are computed from
+device free memory unless an explicit tensor split is supplied.
+
 ## Distributed Llama
 
 - Repository: <https://github.com/b4rtaz/distributed-llama>
