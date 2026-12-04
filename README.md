@@ -12,7 +12,7 @@ faster.
 The first interface is a Termux/Linux CLI. There is no APK, Android GUI, cloud
 service or LittleBit Chat integration.
 
-## Status (verified 2026-12-03)
+## Status (verified 2026-12-04)
 
 | Gate | Status |
 |---|---|
@@ -30,7 +30,11 @@ four-worker runs and 3× repeated runs also passed. More workers were slower on
 the 2-vCPU host; distribution is a capacity mechanism here, not a speedup. These
 are functional results on a sandbox host, not phone benchmarks.
 
-Details, exact hashes and commands: [`docs/verification.md`](docs/verification.md).
+A separate real-model check uses the public 19 MB TinyStories Q4_0 GGUF and
+produces byte-identical output on one CPU and two, three and four workers:
+`./scripts/test-real-model.sh`. The weights are downloaded into an ignored
+directory and are not redistributed. Details, exact hashes and commands:
+[`docs/verification.md`](docs/verification.md).
 
 ## Architecture
 
@@ -127,8 +131,17 @@ Run the integration test:
 ./scripts/test-distributed.sh
 ```
 
-It fails unless every spawned worker reports allocation and `GRAPH_COMPUTE`,
-and distributed output equals the baseline byte-for-byte. It runs two-, three-
+For a real 6-block, 15M-parameter Q4_0 model (downloads 19 MB, verifies its
+SHA-256 and is not committed):
+
+```bash
+./scripts/test-real-model.sh
+```
+
+`test-distributed.sh` fails unless every spawned worker reports allocation and
+`GRAPH_COMPUTE`, and distributed output equals the baseline byte-for-byte. It reads the pinned
+RPC protocol version and device memory from each worker before inference,
+checks that the controller session matches the native metric, runs two-, three-
 and four-worker sessions with exact per-worker RPC byte counts plus a 3×
 repeated benchmark for both the F16 and F32 fixtures, then checks that
 unreachable workers, a truncated GGUF and an insufficient-memory plan fail
@@ -146,9 +159,12 @@ pocketstation run        --model FILE --prompt TEXT (--worker HOST:PORT ... | --
 pocketstation benchmark  --model FILE --prompt TEXT --spawn-workers N [--runs N]
 ```
 
-`status` checks TCP reachability only; it does not authenticate a peer or verify
-the RPC protocol. `plan` reads real GGUF metadata and treats worker memory as an
-operator-declared, point-in-time estimate. It accounts for exact per-block tensor
+`status` performs the pinned RPC HELLO handshake and read-only `DEVICE_COUNT` /
+`GET_DEVICE_MEMORY` queries. It therefore verifies protocol compatibility and
+reports coarse device capacity without loading a model. It still does **not**
+authenticate the peer or prove inference capability. `run` performs the same
+probe before allocating model buffers. `plan` reads real GGUF metadata and
+treats worker memory as an operator-declared, point-in-time estimate. It accounts for exact per-block tensor
 bytes, controller-held input tensors and final-worker output tensors; the result
 is still a requested placement, not backend allocation. `run` refuses to report success
 without evidence. `run --measure-network` inserts a loopback byte relay and
@@ -156,6 +172,11 @@ synchronized native phase markers; it reports exact per-worker transmit/receive
 bytes for RPC setup, model distribution, context allocation, prefill and decode,
 plus proxy connection time and native RPC registration time. The relay is
 byte-transparent and does not authenticate or encrypt the pinned RPC channel.
+
+Each invocation also receives a 128-bit session ID. It is written to the report,
+passed to spawned workers, and echoed by the native executor; a metric from a
+different session is rejected. This is an evidence-correlation identity, not an
+authentication credential.
 
 Global options: `--backend-dir DIR`, `--allow-unverified-backend` (development
 only), `--json`.
@@ -202,11 +223,15 @@ Read [`docs/security.md`](docs/security.md) before using phones.
 - No transparent shared memory; devices contribute storage and compute.
 - No recovery, request replay, discovery, RPC encryption/authentication or GPU
   offload. Worker loss fails the request; it is not retried.
+- The capability probe is read-only but unauthenticated; it checks protocol
+  compatibility and coarse memory, not peer identity or inference readiness.
 - `--measure-network` adds a loopback relay and phase synchronization. Its
   overhead is measured but not zero, and its byte counts are RPC payload bytes,
   not link-layer, TLS or SSH tunnel overhead.
 - No physical-device performance, thermal or capacity result.
 - The synthetic fixture is not a language model; its output is arbitrary bytes.
+  The separate TinyStories Q4_0 test uses real weights but is still a tiny model
+  and a multiprocess host result, not a phone capacity benchmark.
 - Model weights are not distributed by this repository. Review the license of
   any GGUF you run.
 - The Android ARM64 build is a cross-build; Termux runtime compatibility is

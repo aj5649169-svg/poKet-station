@@ -86,6 +86,18 @@ computing = [worker for worker in workers if (worker["graph_compute_messages"] o
 
 assert verification["distributed_allocation_verified"] is True, verification
 assert verification["distributed_compute_verified"] is True, verification
+assert len(distributed["session_id"]) == 32, distributed["session_id"]
+assert distributed["metrics"]["session_id"] == distributed["session_id"], distributed
+assert distributed["controller_start_ticks"], distributed
+assert all(len(report["session_id"]) == 32 for report in (baseline, direct, distributed, three, four)), "session ids"
+for report in (direct, distributed, three, four):
+    for worker in report["workers"]:
+        capability = worker["capability"]
+        assert capability is not None, worker
+        assert capability["protocol_version"] == "10.0.2", capability
+        assert capability["device_count"] >= 1, capability
+        assert capability["devices"], capability
+        assert all(device["total_bytes"] >= device["free_bytes"] for device in capability["devices"]), capability
 assert len(participating) >= 2, workers
 assert len(computing) >= 2, workers
 assert all(worker["rss_bytes"] and worker["rss_bytes"] > 0 for worker in workers), workers
@@ -152,6 +164,48 @@ PY
 
 run_precision f16 "${BASE_PORT}"
 run_precision f32 "$((BASE_PORT + 40))"
+
+# Status must verify the pinned RPC protocol and report device capacity without
+# loading a model. A closed port must fail, not print a successful capability.
+STATUS_PORT=59995
+"${BIN}" worker --bind 127.0.0.1 --port "${STATUS_PORT}" --threads 1 \
+    > "${EVIDENCE}/status-worker.log" 2>&1 &
+STATUS_PID=$!
+cleanup_status() {
+    kill "${STATUS_PID}" 2>/dev/null || true
+    wait "${STATUS_PID}" 2>/dev/null || true
+}
+trap cleanup_status EXIT
+sleep 1
+"${BIN}" status --worker "127.0.0.1:${STATUS_PORT}" --json \
+    > "${EVIDENCE}/status.json"
+python3 - "${EVIDENCE}/status.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    results = json.load(handle)
+assert len(results) == 1, results
+result = results[0]
+assert result["tcp_reachable"] is True, result
+assert result["protocol_verified"] is True, result
+assert result["inference_checked"] is False, result
+capability = result["capability"]
+assert capability["protocol_version"] == "10.0.2", capability
+assert capability["device_count"] >= 1, capability
+assert capability["devices"], capability
+assert all(device["total_bytes"] >= device["free_bytes"] for device in capability["devices"]), capability
+print("worker status capability probe: PASS")
+PY
+cleanup_status
+trap - EXIT
+
+if "${BIN}" status --worker 127.0.0.1:59997 --timeout-ms 200 \
+    > "${EVIDENCE}/status-unreachable.log" 2>&1; then
+    echo "unreachable worker status unexpectedly succeeded" >&2
+    exit 1
+fi
+echo "unreachable worker status failure path: PASS"
 
 # A worker that disappears before inference must fail, not produce a report.
 if "${BIN}" run --model "${ROOT}/fixtures/generated/tiny-pocket-f16.gguf" \

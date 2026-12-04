@@ -174,7 +174,10 @@ pocketstation run --model "$HOME/models/model.gguf" --ctx 512 \
   --allow-trusted-lan --allow-unverified-compute
 ```
 
-The controller cannot read the phones' worker logs, so it reports
+`status` performs a read-only RPC HELLO and device-memory probe, so a successful
+status means the worker speaks the pinned protocol and reports a device. It
+does not authenticate the phone or prove that inference will succeed. The
+controller cannot read the phones' worker logs, so `run` reports
 `allocation_verified_compute_not_observed`. To turn that into compute evidence,
 keep each worker's terminal output and look for `GRAPH_COMPUTE` lines. Do not
 claim compute participation without them.
@@ -239,7 +242,7 @@ stop Termux. Do not use `kill -9` unless necessary.
 | Symptom | Check |
 |---|---|
 | `worker ... did not become ready` | bind address, port, firewall, hotspot client isolation, worker log |
-| `RPC worker ... did not answer or is incompatible` | worker running? both sides built from the same pin? TCP port correct? |
+| `RPC worker ... did not answer or is incompatible` | worker running? both sides built from the same pin? TCP port correct? run `pocketstation status`; it verifies the RPC protocol read-only |
 | `only N worker(s) reported nonzero model allocation` | reduce context or model size, raise declared capacity, check `/proc/meminfo` |
 | `worker(s) never received GRAPH_COMPUTE` | worker crashed or RPC connection dropped; inspect worker log |
 | `context N is outside ...` | lower `--ctx`; it must fit the GGUF's trained context |

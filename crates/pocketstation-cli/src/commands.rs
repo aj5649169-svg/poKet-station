@@ -1,14 +1,15 @@
 //! Command implementations and evidence checks.
 
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pocketstation_backend::{
-    escape_bytes, hostinfo, run_inference, sha256_file, BackendError, BackendPaths, ExecutorMetric,
-    InferenceRequest, PhaseRecord, RpcProxySet, RpcSetup, WorkerSet, EXPECTED_LLAMA_PIN,
+    escape_bytes, hostinfo, new_session_id, probe_rpc, run_inference, sha256_file, BackendError,
+    BackendPaths, ExecutorMetric, InferenceRequest, PhaseRecord, RpcCapabilities, RpcProbeError,
+    RpcProxySet, RpcSetup, WorkerSet, EXPECTED_LLAMA_PIN,
 };
 use pocketstation_core::plan::{plan as build_plan, MAX_WORKERS};
 use pocketstation_core::{Endpoint, GgufModel, ModelSummary, NodeBudget, PlanConfig, PlanInput};
@@ -48,11 +49,17 @@ fn map_backend(error: BackendError) -> CommandError {
     }
 }
 
-fn validate_executor_metric(metric: &ExecutorMetric) -> Result<(), CommandError> {
-    if metric.schema != 1 {
+fn validate_executor_metric(metric: &ExecutorMetric, session_id: &str) -> Result<(), CommandError> {
+    if metric.schema != 2 {
         return Err(CommandError::evidence(format!(
             "native executor reported unsupported metric schema {}",
             metric.schema
+        )));
+    }
+    if metric.session_id != session_id {
+        return Err(CommandError::evidence(format!(
+            "native executor metric belongs to session {:?}, expected {session_id:?}",
+            metric.session_id
         )));
     }
     if metric.backend_pin != EXPECTED_LLAMA_PIN {
@@ -192,24 +199,30 @@ fn exec_worker(mut command: std::process::Command, binary: &Path) -> Result<(), 
 
 pub fn status(options: &CliOptions, args: StatusArgs) -> Result<(), CommandError> {
     let endpoints = parse_endpoints(&args.workers)?;
-    let timeout = Duration::from_millis(args.timeout_ms.max(1));
+    // Bound even an operator-supplied timeout so status cannot hang a script.
+    let timeout = Duration::from_millis(args.timeout_ms.clamp(1, 30_000));
     let mut results = Vec::with_capacity(endpoints.len());
+    let mut failed = Vec::new();
     for endpoint in endpoints {
         let started = Instant::now();
-        let mut reachable = false;
-        if let Some(address) = (endpoint.host.as_str(), endpoint.port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut addresses| addresses.next())
-        {
-            reachable = TcpStream::connect_timeout(&address, timeout).is_ok();
+        let probe_result = probe_rpc(&endpoint, timeout);
+        let reachable = !matches!(
+            &probe_result,
+            Err(RpcProbeError::Connect { .. } | RpcProbeError::Resolve { .. })
+        );
+        let protocol_verified = probe_result.is_ok();
+        let probe = probe_result.ok();
+        if !reachable || !protocol_verified {
+            failed.push(endpoint.to_string());
         }
         results.push(serde_json::json!({
             "endpoint": endpoint.to_string(),
             "tcp_reachable": reachable,
+            "protocol_verified": protocol_verified,
             "latency_ms": started.elapsed().as_secs_f64() * 1000.0,
-            "protocol_verified": false,
-            "note": "TCP reachability only; this does not authenticate the peer or verify RPC protocol compatibility"
+            "capability": probe,
+            "inference_checked": false,
+            "note": "Read-only HELLO/device-capacity probe; it does not authenticate the peer or prove inference"
         }));
     }
     if options.json {
@@ -219,22 +232,48 @@ pub fn status(options: &CliOptions, args: StatusArgs) -> Result<(), CommandError
         );
     } else {
         for result in &results {
+            let capability = result.get("capability");
             println!(
                 "{}: {} ({:.1} ms)",
                 result["endpoint"].as_str().unwrap_or("?"),
-                if result["tcp_reachable"].as_bool().unwrap_or(false) {
-                    "reachable"
+                if result["protocol_verified"].as_bool().unwrap_or(false) {
+                    "RPC compatible"
+                } else if result["tcp_reachable"].as_bool().unwrap_or(false) {
+                    "TCP reachable, RPC probe failed"
                 } else {
                     "unreachable"
                 },
                 result["latency_ms"].as_f64().unwrap_or(0.0)
             );
+            if let Some(capability) = capability {
+                println!(
+                    "  protocol {} devices={} probe={:.2} ms",
+                    capability["protocol_version"].as_str().unwrap_or("?"),
+                    capability["device_count"].as_u64().unwrap_or(0),
+                    capability["probe_ms"].as_f64().unwrap_or(0.0)
+                );
+                for device in capability["devices"].as_array().into_iter().flatten() {
+                    println!(
+                        "  device {}: {} B free / {} B total",
+                        device["index"].as_u64().unwrap_or(0),
+                        device["free_bytes"].as_u64().unwrap_or(0),
+                        device["total_bytes"].as_u64().unwrap_or(0)
+                    );
+                }
+            }
         }
         println!(
-            "note: TCP reachability only; raw RPC authentication and protocol version are not verified"
+            "note: read-only HELLO and device-memory probe; it does not authenticate the peer, prove inference capability or measure performance"
         );
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(CommandError::runtime(format!(
+            "worker capability check failed for {}",
+            failed.join(", ")
+        )))
+    }
 }
 
 fn parse_endpoints(texts: &[String]) -> Result<Vec<Endpoint>, CommandError> {
@@ -562,16 +601,32 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
     let (_summary, model_report) = load_model(&config.model)?;
     let (endpoints, spawned) = resolve_workers(config)?;
     let split = parse_tensor_split(config.tensor_split.as_deref(), endpoints.len())?;
+    let session_id = new_session_id();
 
     let log_dir = config.worker_logs.clone().unwrap_or_else(temp_log_dir);
     let mut workers = if spawned {
         Some(
-            WorkerSet::spawn(&endpoints, &backend, config.threads, &log_dir)
+            WorkerSet::spawn(&endpoints, &backend, config.threads, &log_dir, &session_id)
                 .map_err(map_backend)?,
         )
     } else {
         None
     };
+    // Probe read-only protocol/capacity before allocating model buffers. The
+    // probe does not prove compute; it rejects an incompatible worker before a
+    // potentially large weight transfer begins.
+    let probe_timeout = Duration::from_secs(2).min(Duration::from_secs(config.timeout.max(1)));
+    let capabilities: Vec<RpcCapabilities> = endpoints
+        .iter()
+        .map(|endpoint| {
+            probe_rpc(endpoint, probe_timeout).map_err(|error| {
+                CommandError::evidence(format!(
+                    "worker {} failed the read-only capability probe: {error}",
+                    endpoint
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
     let proxy_set = if config.measure_network {
         Some(RpcProxySet::start(&endpoints).map_err(map_backend)?)
     } else {
@@ -602,6 +657,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         .unwrap_or_default();
 
     let request = InferenceRequest {
+        session_id: session_id.clone(),
         model: config.model.clone(),
         prompt: config.prompt.clone(),
         ctx: config.ctx,
@@ -627,7 +683,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         }
     };
 
-    validate_executor_metric(&output.metric)?;
+    validate_executor_metric(&output.metric, &session_id)?;
 
     if spawned {
         if let Some(set) = workers.as_mut() {
@@ -679,6 +735,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         };
         worker_reports.push(WorkerReport {
             endpoint: endpoint.to_string(),
+            capability: capabilities.get(index).cloned(),
             rpc_endpoint: if config.measure_network {
                 Some(needle.clone())
             } else {
@@ -743,7 +800,9 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
     let prompt_hash = hash_bytes(config.prompt.as_bytes());
     let output_hash = hash_bytes(&output.stdout);
     let report = RunReport {
-        schema: 1,
+        schema: 2,
+        session_id,
+        controller_start_ticks: hostinfo::process_start_ticks(std::process::id()),
         mode: if spawned {
             "multiprocess_host".to_owned()
         } else {
@@ -788,6 +847,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
                 } else {
                     "Remote worker logs were not available; compute participation is not proven by this report.".to_owned()
                 },
+                "Worker protocol and device memory were probed read-only before inference; that probe is not compute evidence.".to_owned(),
             ],
         },
     };
@@ -797,7 +857,9 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
 pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandError> {
     let backend = backend(options)?;
     let (_, model_report) = load_model(&args.model)?;
+    let session_id = new_session_id();
     let request = InferenceRequest {
+        session_id: session_id.clone(),
         model: args.model,
         prompt: args.prompt.clone(),
         ctx: args.ctx,
@@ -813,9 +875,11 @@ pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandE
         phase_sync: false,
     };
     let output = run_inference(&backend, &request).map_err(map_backend)?;
-    validate_executor_metric(&output.metric)?;
+    validate_executor_metric(&output.metric, &session_id)?;
     let report = RunReport {
-        schema: 1,
+        schema: 2,
+        session_id,
+        controller_start_ticks: hostinfo::process_start_ticks(std::process::id()),
         mode: "single_device_baseline".to_owned(),
         model: model_report,
         prompt: PromptReport {
@@ -881,7 +945,7 @@ pub fn benchmark(options: &CliOptions, args: BenchmarkArgs) -> Result<(), Comman
     let median = |values: &[f64]| values[values.len() / 2];
 
     let report = BenchmarkReport {
-        schema: 1,
+        schema: 2,
         runs: reports.len(),
         model: first.model.clone(),
         prompt: first.prompt.clone(),
@@ -929,6 +993,15 @@ fn print_run(options: &CliOptions, report: &RunReport) {
         );
         return;
     }
+    println!("session: {}", report.session_id);
+    println!(
+        "controller: pid={} start_ticks={}",
+        std::process::id(),
+        report
+            .controller_start_ticks
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unknown".to_owned())
+    );
     println!("mode: {}", report.mode);
     println!(
         "model: {} bytes, sha256 {}, {} layers, precision {}",
@@ -967,6 +1040,26 @@ fn print_run(options: &CliOptions, report: &RunReport) {
                     .unwrap_or_else(|| "unknown".to_owned()),
                 worker.log_path.as_deref().unwrap_or("remote")
             );
+            if let Some(capability) = &worker.capability {
+                let free: u64 = capability
+                    .devices
+                    .iter()
+                    .map(|device| device.free_bytes)
+                    .sum();
+                let total: u64 = capability
+                    .devices
+                    .iter()
+                    .map(|device| device.total_bytes)
+                    .sum();
+                println!(
+                    "    capability protocol {} devices={} free={} B total={} B probe={:.2} ms",
+                    capability.protocol_version,
+                    capability.device_count,
+                    free,
+                    total,
+                    capability.probe_ms
+                );
+            }
             if let Some(network) = &worker.network {
                 println!(
                     "    rpc via {}: tx={} B rx={} B total={} B connections={} connect={:.2} ms setup={} errors={}",
@@ -1026,6 +1119,36 @@ mod tests {
             allow_unverified_compute: false,
             measure_network: false,
         }
+    }
+
+    fn metric(session_id: &str) -> ExecutorMetric {
+        ExecutorMetric {
+            schema: 2,
+            session_id: session_id.to_owned(),
+            backend: "llama.cpp".to_owned(),
+            backend_pin: EXPECTED_LLAMA_PIN.to_owned(),
+            ttft_us: 1,
+            total_us: 2,
+            prompt_tokens: 1,
+            output_tokens: 1,
+            ctx: 8,
+            max_tokens: 1,
+            model_size_bytes: 1,
+            model_params: 1,
+        }
+    }
+
+    #[test]
+    fn accepts_metric_from_the_current_session() {
+        assert!(validate_executor_metric(&metric("abc"), "abc").is_ok());
+    }
+
+    #[test]
+    fn rejects_metric_from_another_session_or_schema() {
+        assert!(validate_executor_metric(&metric("abc"), "def").is_err());
+        let mut old = metric("abc");
+        old.schema = 1;
+        assert!(validate_executor_metric(&old, "abc").is_err());
     }
 
     #[test]

@@ -34,6 +34,9 @@ impl WorkerIdentity {
 
 #[derive(Debug, Clone)]
 pub struct InferenceRequest {
+    /// Identity for this controller invocation. The native executor echoes it
+    /// in its metric so output from another run cannot be accepted.
+    pub session_id: String,
     pub model: PathBuf,
     pub prompt: String,
     pub ctx: u32,
@@ -56,6 +59,7 @@ pub struct InferenceRequest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExecutorMetric {
     pub schema: u32,
+    pub session_id: String,
     pub backend: String,
     pub backend_pin: String,
     pub ttft_us: u64,
@@ -120,6 +124,7 @@ pub fn run_inference(
 ) -> Result<ExecutorOutput, BackendError> {
     let mut command = Command::new(&backend.executor);
     command
+        .env("POCKETSTATION_SESSION_ID", &request.session_id)
         .arg("--model")
         .arg(&request.model)
         .arg("--prompt")
@@ -498,6 +503,7 @@ mod tests {
     #[cfg(unix)]
     fn request(cancel: Option<Arc<AtomicBool>>, workers: Vec<u32>) -> InferenceRequest {
         InferenceRequest {
+            session_id: "test".to_owned(),
             model: PathBuf::from("unused.gguf"),
             prompt: "unused".to_owned(),
             ctx: 8,
@@ -554,7 +560,7 @@ mod tests {
             "#!/bin/sh\n\
              printf 'POCKETSTATION_PHASE {\"phase\":\"start\",\"elapsed_us\":1}\n' >&2\n\
              dd bs=1 count=1 of=/dev/null 2>/dev/null\n\
-             printf 'POCKETSTATION_METRIC {\"schema\":1,\"backend\":\"llama.cpp\",\"backend_pin\":\"test\",\"ttft_us\":1,\"total_us\":2,\"prompt_tokens\":1,\"output_tokens\":1,\"ctx\":8,\"max_tokens\":1,\"model_size_bytes\":1,\"model_params\":1}\n' >&2\n",
+             printf 'POCKETSTATION_METRIC {\"schema\":2,\"session_id\":\"test\",\"backend\":\"llama.cpp\",\"backend_pin\":\"test\",\"ttft_us\":1,\"total_us\":2,\"prompt_tokens\":1,\"output_tokens\":1,\"ctx\":8,\"max_tokens\":1,\"model_size_bytes\":1,\"model_params\":1}\n' >&2\n",
         );
         let mut synced = request(None, Vec::new());
         synced.phase_sync = true;

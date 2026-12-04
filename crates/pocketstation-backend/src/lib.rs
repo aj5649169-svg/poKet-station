@@ -9,6 +9,8 @@ pub mod hostinfo;
 pub mod network;
 pub mod paths;
 pub mod process;
+pub mod rpc_probe;
+pub mod session;
 
 pub use executor::{
     escape_bytes, run_inference, DeviceReport, ExecutorMetric, ExecutorOutput, InferenceRequest,
@@ -20,3 +22,8 @@ pub use paths::{
     EXPECTED_LLAMA_PIN, EXPECTED_LLAMA_TAG,
 };
 pub use process::{spawn_worker, SpawnedWorker, WorkerSet};
+pub use rpc_probe::{
+    probe_rpc, RpcCapabilities, RpcDevice, RpcProbeError, RPC_PROTO_MAJOR, RPC_PROTO_MINOR,
+    RPC_PROTO_PATCH,
+};
+pub use session::new_session_id;

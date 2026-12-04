@@ -1,6 +1,6 @@
 # Verification
 
-Date: 2026-12-03. Every result below comes from this repository at the stated
+Date: 2026-12-04. Every result below comes from this repository at the stated
 commands. Nothing here is a physical-phone result.
 
 ## Environment
@@ -40,10 +40,11 @@ greedy sampling.
 |---|---|
 | `cargo fmt --all -- --check` | PASS, no diff |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS, no warnings |
-| `cargo test --workspace --locked` | PASS: 15 backend + 4 CLI + 25 core = 44 passed, 0 failed |
+| `cargo test --workspace --locked` | PASS: 20 backend + 6 CLI + 25 core = 51 passed, 0 failed |
 | `cargo build --release --locked --workspace` | PASS |
 | `./scripts/build-backend.sh` | PASS: llama.cpp `b12658`, executor + `ggml-rpc-server`, manifest written |
-| `./scripts/test-distributed.sh` | PASS: F16 and F32, 2/3/4 workers with exact network measurement, direct/instrumented comparison, 3× benchmark, unreachable-worker, malformed-GGUF and insufficient-memory failures |
+| `./scripts/test-distributed.sh` | PASS: F16 and F32, 2/3/4 workers with exact network measurement, direct/instrumented comparison, capability/session assertions, 3× benchmark, worker-status, unreachable-worker, malformed-GGUF and insufficient-memory failures |
+| `./scripts/test-real-model.sh` | PASS: 19,077,344-byte TinyStories Q4_0 GGUF, baseline plus 2/3/4 workers, byte-identical output, capability/network evidence and 3× measured benchmark |
 | `./scripts/build-android.sh` | PASS (Phase II native source): `b12658` cross-build, ELF inspection, package + SHA-256 |
 | `actionlint .github/workflows/ci.yml` | PASS |
 | GitHub Actions run [#2](https://github.com/aj5649169-svg/poKet-station/actions/runs/46939388063) | PASS on `0b36e25`: all three jobs |
@@ -142,13 +143,94 @@ conservative (it includes padding).
 - `libc++_shared.so` is not needed and is not packaged.
 - Package rebuilt after the Phase III phase-marker executor change:
   `dist/pocketstation-android-arm64.tar.gz`, SHA-256
-  `8bd8dab68b4645bec01436fb00c419f621ab46c2951a23ff10fc747ca2a4962f`.
+  `8f60934f7b88d00f62d15a7f18213d5d7ad44747806bcf787b564bad5373e19b`.
   It contains `bin/pocketstation`, `bin/pocketstation-exec`,
   `bin/ggml-rpc-server`, `backend-manifest.json`, `share/phone-demo.sh`,
   licenses and the Termux guide. The CLI verifies both bundled binaries and
   finds them by default after extraction.
 - The artifact was rebuilt and ELF-inspected after the Phase III native
-  executor changes (network phase markers). No phone runtime claim is made.
+  executor changes (network phase markers and the session-bearing metric). No
+  phone runtime claim is made.
+
+## Phase III Batch F: real-model integration (2026-12-04)
+
+`scripts/test-real-model.sh` downloads
+`ggml-org/tiny-llamas/stories15M-q4_0.gguf` (not redistributed), verifies SHA-256
+`66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739`, and runs
+one real GGUF across one CPU and two, three and four RPC workers. The model has
+6 blocks and 19,077,344 bytes. Prompt `Once upon a time`, context 128, greedy,
+16 output tokens. Output SHA-256 was
+`66da57bf915525a3ce8cfa906bddb7613f9fd1c15cbacaae593ad2b35b4fcf82` for every
+configuration, and the decoded text was:
+
+```
+, there was a little girl named Lily. She loved to play outside and
+```
+
+| Workers | TTFT ms | Decode tok/s | Per-worker allocation bytes | Per-worker tx bytes |
+|---|---:|---:|---|---|
+| 1 (baseline) | 2.66 | 1011.53 | local CPU | n/a |
+| 2 | 8.97 | 282.65 | 2243953, 10915676 | 2480018, 11105861 |
+| 3 | 17.35 | 199.13 | 1688207, 1121976, 10359931 | 1887521, 1292032, 10510095 |
+| 4 | 19.43 | 154.33 | 1121976, 1121976, 1121976, 9793700 | 1295024, 1292032, 1299536, 9836268 |
+
+All distributed workers reported nonzero allocation, two `GRAPH_COMPUTE`
+messages, protocol `10.0.2` and nonzero tx/rx. The final worker holds the
+output tensor, so its allocation dominates: moving from two to four workers
+only reduced the maximum worker allocation from 10.9 MB to 9.8 MB. On this
+2-vCPU host, more workers were slower. This is capacity behaviour, not a
+speedup claim.
+
+A measured two-worker 3× benchmark gave median TTFT 10.61 ms and 197.96 tok/s
+with identical output on all three runs. The direct two-worker run was
+7.35 ms / 329.87 tok/s in the earlier sample; timing is single-run and noisy.
+
+`scripts/test-real-model.sh` also starts two manual workers, waits until one
+has received `GRAPH_COMPUTE`, then kills it during decode. The controller exits
+6 with no success report. The native log shows `recv returned 0 (peer closed?)`
+and `Remote RPC server crashed or returned malformed response`; the JSON output
+file is empty. This verifies explicit failure on a real mid-decode disconnect,
+not automatic recovery or replay.
+The model weights are not committed. Provenance is the public
+`ggml-org/tiny-llamas` GGUF, derived from the TinyStories/llama2.c model family;
+review the upstream model license before redistribution. This remains a
+multiprocess host result, not a phone result.
+
+## Phase III Batch C: capability and session identity (2026-12-04)
+
+`status` and `run` now perform a read-only probe before model loading. It sends
+the pinned `RPC_CMD_HELLO` (14), then `RPC_CMD_DEVICE_COUNT` (15) and
+`RPC_CMD_GET_DEVICE_MEMORY` (11), with exact response-size checks, a 64 KiB
+response cap and one bounded deadline. Source evidence in the pinned checkout:
+`vendor/llama.cpp/ggml/src/ggml-rpc/ggml-rpc.cpp` lines 64-86 (command IDs),
+125-140 (HELLO structs), 1636-1641 (server version/flags) and 2707-2727
+(read-only command handlers); protocol constants are in
+`vendor/llama.cpp/ggml/include/ggml-rpc.h`.
+
+Observed against a real local `ggml-rpc-server`:
+
+```
+endpoint: 127.0.0.1:59995
+protocol: 10.0.2
+device_count: 1
+free_bytes: 4294967296  total_bytes: 4294967296
+protocol_verified: true  inference_checked: false
+```
+
+The values are what the pinned worker reports in this gVisor sandbox. The probe
+does not authenticate the worker, load a model or submit graph work, so this is
+capability/compatibility evidence, not inference evidence. A closed port makes
+`status` exit non-zero instead of printing a successful capability.
+
+Every run now has a 128-bit session ID. In a measured two-worker F16 run the
+report session and executor metric session were both
+`5344aa3e6c3406960b95bd989ad2f8f9`, and both workers reported protocol `10.0.2`,
+nonzero allocation and two `GRAPH_COMPUTE` messages. A metric from a different
+session, or the previous schema, is rejected by a unit test. The session ID is
+an evidence-correlation label, not a secret or authentication credential.
+
+The probe speaks the protocol's native-endian framing. The supported host and
+Android ARM64 targets are little-endian; cross-endian operation is not claimed.
 
 ### Security verification
 
@@ -218,16 +300,19 @@ unaffected by that timing noise.
 | Gate | Status | Evidence |
 |---|---|---|
 | P0 real host distributed inference | **PASS** | One model, 2/3/4 workers, nonzero allocations, `GRAPH_COMPUTE` on every worker, F16 and F32 output equal to their baselines |
-| P1 CLI, planner, failure handling | **PASS** | `plan` 2/3/4-node tests, exact block/input/output accounting, checked arithmetic, controller-input rejection, context/worker/manual-mode refusals, cancellation/timeout/worker-loss/PID-reuse tests, malformed GGUF, actionable errors and exit codes |
+| P1 CLI, planner, failure handling | **PASS** | 51 unit tests, including exact block/input/output accounting, controller-input rejection, cancellation/timeout/worker-loss/PID-reuse, RPC probe framing/bounds and session mismatch; integration covers malformed GGUF, insufficient memory and worker status failures |
 | P2 Android ARM64 build + inspection | **PASS (build/inspection)** | NDK r27c cross-build after the Phase III executor changes, ELF checks, checksummed package, Termux guide and phone helper |
 | P2 Termux/phone runtime | **NOT RUN** | No physical device or working Android runtime in this environment |
-| P3 configured CI green on implementation SHA | **PASS on Phase III checkpoint `6edfc23`** | Run #9 passed Rust, Android and real-host jobs; runs #8 and #7 also passed on their commits. |
+| P3 configured CI green on implementation SHA | **PASS on Phase III checkpoint `6edfc23`** | Run #9 passed Rust, Android and real-host jobs; runs #8 and #7 also passed on their commits. Batch C needs its own green run on the new commit. |
+| Phase III-C capability/session identity | HOST-VERIFIED | Read-only HELLO/device-memory probe, bounded response checks, protocol rejection, closed-port failure, 51 unit tests, session echoed by executor and checked in the real integration suite |
+| Phase III-F real-model integration | HOST-VERIFIED | 19,077,344-byte TinyStories Q4_0 GGUF, byte-identical output on 1/2/3/4 workers, 2/3/4 measured traffic, 3× benchmark and real mid-decode disconnect failure |
 | P4 physical multi-phone, F16 capacity demonstration | **NOT RUN** | No phones available; scripts and guide are ready, no result is claimed |
 
 ## What these results do and do not prove
 
 They prove that the pinned `b12658` llama.cpp RPC path executes one model across
-two, three and four real worker processes for F16 and F32, that each worker
+two, three and four real worker processes for F16 and F32 synthetic fixtures,
+and separately for a real 15M-parameter TinyStories Q4_0 GGUF, that each worker
 allocates model data and receives compute commands, that repeated runs are
 deterministic, and that cancellation, timeout, worker loss and malformed input
 abort rather than fabricate output.

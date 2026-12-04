@@ -52,6 +52,15 @@ the pinned server as hardened or authenticated.
 - **Strict endpoint parsing**: only `HOST:PORT` (bracketed IPv6 allowed), no URL
   schemes, paths, credentials, whitespace, control characters or port 0;
   duplicate targets are rejected.
+- **Read-only capability probe**: `status` and `run` send the pinned RPC `HELLO`,
+  `DEVICE_COUNT` and `GET_DEVICE_MEMORY` messages with one bounded deadline and
+  exact response-size checks before inference. This verifies protocol
+  compatibility and coarse device capacity only. It does not authenticate the
+  worker, prove inference capability or protect later RPC commands.
+- **Session correlation**: each invocation gets a 128-bit random session ID that
+  is recorded in the report, exported to the executor and echoed in its metric.
+  A mismatched metric is rejected. The ID is not a secret or an authentication
+  token.
 - **No shell invocation**: workers and the executor are spawned with an argv
   array, never a concatenated shell string.
 - **Loopback-only measurement relay**: `--measure-network` binds an ephemeral
@@ -170,8 +179,9 @@ Operational requirements:
 - Keep `-L` bound to loopback (the default). Do not enable `GatewayPorts`.
 - The tunnel protects transit, not the RPC endpoint. Anyone with access to the
   phone account or its loopback can still attack the worker.
-- `status` only proves TCP reachability through the tunnel; it does not verify
-  the RPC protocol version.
+- `status` performs a read-only HELLO and device-memory probe, so it verifies
+  protocol compatibility and coarse capacity through the tunnel. It does not
+  authenticate the peer or prove inference capability.
 
 ## What is not protected
 

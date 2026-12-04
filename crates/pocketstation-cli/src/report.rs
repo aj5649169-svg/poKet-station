@@ -1,5 +1,6 @@
 //! Serializable evidence reports. No prompt text is stored in reports.
 
+use pocketstation_backend::RpcCapabilities;
 use pocketstation_core::{BackendEvidence, ModelSummary};
 use serde::Serialize;
 
@@ -57,6 +58,7 @@ pub struct OutputReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricReport {
+    pub session_id: String,
     pub ttft_ms: f64,
     pub total_ms: f64,
     pub decode_ms: f64,
@@ -81,6 +83,7 @@ impl MetricReport {
             0.0
         };
         Self {
+            session_id: metric.session_id.clone(),
             ttft_ms: metric.ttft_us as f64 / 1000.0,
             total_ms: metric.total_us as f64 / 1000.0,
             decode_ms: decode_us as f64 / 1000.0,
@@ -125,6 +128,8 @@ pub struct WorkerNetworkReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkerReport {
     pub endpoint: String,
+    /// Read-only HELLO/device-memory probe taken before model loading.
+    pub capability: Option<RpcCapabilities>,
     /// Loopback proxy endpoint used only when network measurement is enabled.
     pub rpc_endpoint: Option<String>,
     /// Exact byte counts from the loopback relay, including phase deltas.
@@ -150,6 +155,10 @@ pub struct VerificationReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct RunReport {
     pub schema: u32,
+    /// Identity for this controller invocation, echoed by the executor metric.
+    pub session_id: String,
+    /// Controller procfs start time, paired with the PID for local identity.
+    pub controller_start_ticks: Option<u64>,
     pub mode: String,
     pub model: ModelReport,
     pub prompt: PromptReport,
@@ -190,7 +199,8 @@ mod tests {
 
     fn metric(ttft_us: u64, total_us: u64, output_tokens: u32) -> ExecutorMetric {
         ExecutorMetric {
-            schema: 1,
+            schema: 2,
+            session_id: "test".to_owned(),
             backend: "llama.cpp".to_owned(),
             backend_pin: "test".to_owned(),
             ttft_us,

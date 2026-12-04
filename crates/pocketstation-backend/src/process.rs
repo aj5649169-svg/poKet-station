@@ -70,6 +70,7 @@ impl WorkerSet {
         backend: &BackendPaths,
         threads: u32,
         log_dir: &Path,
+        session_id: &str,
     ) -> Result<Self, BackendError> {
         std::fs::create_dir_all(log_dir).map_err(|source| BackendError::Io {
             path: log_dir.to_path_buf(),
@@ -77,7 +78,9 @@ impl WorkerSet {
         })?;
         let mut workers = Vec::with_capacity(endpoints.len());
         for endpoint in endpoints {
-            workers.push(spawn_worker(endpoint, backend, threads, log_dir)?);
+            workers.push(spawn_worker(
+                endpoint, backend, threads, log_dir, session_id,
+            )?);
         }
         Ok(Self { workers })
     }
@@ -116,6 +119,7 @@ pub fn spawn_worker(
     backend: &BackendPaths,
     threads: u32,
     log_dir: &Path,
+    session_id: &str,
 ) -> Result<SpawnedWorker, BackendError> {
     let log_path = log_dir.join(format!(
         "worker-{}-{}.log",
@@ -140,6 +144,7 @@ pub fn spawn_worker(
         .arg("-t")
         .arg(threads.to_string())
         .env("GGML_RPC_DEBUG", "2")
+        .env("POCKETSTATION_SESSION_ID", session_id)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));

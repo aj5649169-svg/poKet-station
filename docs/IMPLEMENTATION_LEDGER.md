@@ -1,6 +1,6 @@
 # Implementation ledger
 
-Last updated: 2026-12-03. This file is the persistent checkpoint.
+Last updated: 2026-12-04. This file is the persistent checkpoint.
 
 ## Current checkpoint
 
@@ -39,12 +39,14 @@ Last updated: 2026-12-03. This file is the persistent checkpoint.
 |---|---|---|
 | P0 real host distributed inference | PASS | F16 and F32: 2/3/4 workers with nonzero allocations and >=2 `GRAPH_COMPUTE` each; output equals baseline; see `docs/verification.md` |
 | P1 CLI/planner/failure handling | PASS | 25 core tests (2/3/4-node planning, exact block/input/output accounting, shortages, overflow, context, duplicate/unaligned GGUF), 4 CLI tests and 15 backend tests (network relay, phase sync, cancellation, timeout, worker loss, PID reuse, bounded pipes) |
-| P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED; rebuilt after Phase III native changes, package SHA-256 `8bd8dab...` |
+| P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED;   rebuilt after Phase III network/session native changes, package SHA-256 `8f60934...` |
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
 | P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
 | Phase III-A network observability | CI-VERIFIED | 2/3/4 workers F16/F32, exact per-worker tx/rx and phase deltas; direct/instrumented overhead measured; run #9 green |
-| Phase III-B tensor-aware planning | HOST-VERIFIED, CI-VERIFIED | Exact block/input/output accounting and controller-input rejection; 44 unit tests; run #9 green |
+| Phase III-B tensor-aware planning | HOST-VERIFIED, CI-VERIFIED | Exact block/input/output accounting and controller-input rejection; 51 unit tests; run #9 green |
+| Phase III-C capability/session identity | HOST-VERIFIED | Read-only HELLO + device-memory probe, protocol rejection, bounded responses, 51 unit tests, real status and session correlation in integration; CI pending |
+| Phase III-F real-model integration | HOST-VERIFIED | Public TinyStories 15M Q4_0 GGUF, output identical on 1/2/3/4 workers, 2/3/4 measured traffic, 3x benchmark and real mid-decode disconnect failure; CI optional/download script |
 
 ## Phase I completion fix
 
@@ -145,6 +147,47 @@ Planning remains `estimated_request`; effective placement is backend evidence.
 The pinned loader assigns `dev_input` to CPU and `dev_output` through the split
 bucket, as documented from `src/llama-model.cpp`.
 
+## Phase III Batch C: capability and session identity
+
+18. Added `rpc_probe.rs`: a read-only client for the pinned RPC HELLO,
+    `DEVICE_COUNT` and `GET_DEVICE_MEMORY` commands. It uses one bounded
+    deadline, exact response lengths, a 64 KiB cap and a 64-device cap. It never
+    allocates buffers, sends tensors or submits graph work.
+19. `status` now verifies protocol compatibility and reports device count and
+    free/total memory instead of only testing TCP. It exits non-zero for an
+    unreachable or incompatible worker. `run` performs the same probe before
+    model loading so an incompatible worker is rejected before weight transfer.
+20. Added per-invocation 128-bit session IDs from `/dev/urandom` (with a
+    hashed fallback). The ID is recorded in reports, exported to spawned
+    workers and the executor, and echoed in `POCKETSTATION_METRIC` schema 2.
+    A metric from another session or the old schema is rejected.
+21. Extended integration coverage with a real `pocketstation worker` status
+    probe, a closed-port status failure, protocol/device assertions for every
+    inference worker and report/metric session equality.
+
+Host observation: the pinned worker reported protocol `10.0.2`, one device and
+4 GiB free/total in this sandbox; probe latency was sub-millisecond after
+connect. These are capability observations, not inference or phone results.
+
+## Phase III Batch F: real-model integration
+
+22. Added `scripts/test-real-model.sh`: verifies a pinned public TinyStories
+    Q4_0 GGUF hash, runs a single-device baseline and 2/3/4 workers, checks
+    byte-identical output, capability/session evidence, nonzero traffic and a
+    3x measured benchmark. Weights are downloaded into ignored `.tools/models`
+    and are not committed or redistributed.
+23. Real-model host result: 19,077,344-byte, 6-block Q4_0 model; output
+    `66da57bf...` identical for 1/2/3/4 workers. Allocations were 2,243,953 /
+    10,915,676 B (2), 1,688,207 / 1,121,976 / 10,359,931 B (3) and
+    1,121,976 / 1,121,976 / 1,121,976 / 9,793,700 B (4). The output tensor on
+    the final worker dominates capacity, so extra workers barely reduce the
+    largest allocation. More workers were slower on this 2-vCPU host.
+24. Added a real mid-decode disconnect test: two manual workers, wait for
+    `GRAPH_COMPUTE`, kill one, require a nonzero controller exit and an empty
+    success-report file. The executor reported `recv returned 0 (peer closed?)`
+    and `Remote RPC server crashed or returned malformed response`. There is no
+    replay, retry or migration; recovery remains explicit failure.
+
 ## Verified findings
 
 - llama.cpp `b12658` exposes a remote CPU device through `ggml-rpc-server`,
@@ -200,8 +243,11 @@ Exact revisions and license findings are in `docs/research.md`:
   tunnel bytes. Measurement is opt-in and adds relay/phase-sync overhead.
 - The relay does not parse RPC or provide authentication/encryption; it is not a
   secure transport.
-- RPC protocol version is checked by upstream HELLO during executor startup, not
-  by `pocketstation status`; remote pin identity is not cryptographically proven.
+- RPC protocol version is now checked by both `pocketstation status` and the
+executor, but remote pin identity is not cryptographically proven. The probe is
+unauthenticated and does not make the data plane safe.
+- Session IDs correlate evidence from one controller invocation; they are not
+  secrets, signatures or peer authentication.
 - The synthetic fixtures are not language models; their output is arbitrary bytes.
 - The Android package was rebuilt locally and ELF-inspected; it has not been
   run on a phone.

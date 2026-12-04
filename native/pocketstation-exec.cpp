@@ -13,6 +13,7 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <cctype>
 #include <cerrno>
 #include <clocale>
 #include <cmath>
@@ -169,6 +170,18 @@ bool parse_args(int argc, char ** argv, Args & args) {
     if (!args.rpc.empty() && !args.tensor_split.empty() && args.tensor_split.size() != args.rpc.size()) {
         std::fprintf(stderr, "pocketstation-exec: --tensor-split needs one value per --rpc endpoint\n");
         return false;
+    }
+    return true;
+}
+
+bool valid_session_id(const char * value) {
+    if (value == nullptr || std::strlen(value) != 32) {
+        return false;
+    }
+    for (const char * cursor = value; *cursor != '\0'; ++cursor) {
+        if (!std::isxdigit(static_cast<unsigned char>(*cursor))) {
+            return false;
+        }
     }
     return true;
 }
@@ -444,11 +457,15 @@ int main(int argc, char ** argv) {
     std::fputc('\n', stdout);
     std::fflush(stdout);
 
+    const char * session_id = std::getenv("POCKETSTATION_SESSION_ID");
+    if (!valid_session_id(session_id)) {
+        session_id = "unknown";
+    }
     std::fprintf(stderr,
-        "POCKETSTATION_METRIC {\"schema\":1,\"backend\":\"llama.cpp\",\"backend_pin\":\"%s\","
+        "POCKETSTATION_METRIC {\"schema\":2,\"session_id\":\"%s\",\"backend\":\"llama.cpp\",\"backend_pin\":\"%s\","
         "\"ttft_us\":%lld,\"total_us\":%lld,\"prompt_tokens\":%d,\"output_tokens\":%d,"
         "\"ctx\":%d,\"max_tokens\":%d,\"model_size_bytes\":%llu,\"model_params\":%llu}\n",
-        POCKETSTATION_LLAMA_PIN,
+        session_id, POCKETSTATION_LLAMA_PIN,
         static_cast<long long>(ttft_us < 0 ? total_us : ttft_us),
         static_cast<long long>(total_us),
         n_prompt, decoded, args.ctx, args.max_tokens,
