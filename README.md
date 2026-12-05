@@ -152,11 +152,13 @@ instead of producing a report. Host workers share physical RAM; this is labelled
 
 ```
 pocketstation worker     --bind 127.0.0.1 --port 50052 [--threads N] [--allow-trusted-lan]
+                         [--cache-dir DIR [--cache-max-bytes SIZE]]
 pocketstation status     --worker HOST:PORT [--worker ...] [--timeout-ms N]
 pocketstation plan       --model FILE --ctx N --worker HOST:PORT=SIZE [--json]
 pocketstation baseline   --model FILE --prompt TEXT [--ctx N] [--max-tokens N]
 pocketstation run        --model FILE --prompt TEXT (--worker HOST:PORT ... | --spawn-workers N)
 pocketstation benchmark  --model FILE --prompt TEXT --spawn-workers N [--runs N]
+pocketstation cache      status|clear|prune --dir DIR [--max-bytes SIZE] [--json]
 ```
 
 `status` performs the pinned RPC HELLO handshake and read-only `DEVICE_COUNT` /
@@ -177,6 +179,25 @@ Each invocation also receives a 128-bit session ID. It is written to the report,
 passed to spawned workers, and echoed by the native executor; a metric from a
 different session is rejected. This is an evidence-correlation identity, not an
 authentication credential.
+
+### Worker tensor cache
+
+`worker --cache-dir DIR` opts into the pinned RPC server's local tensor cache.
+The path is a **root**, not the final directory: the server stores eligible
+weights in `DIR/rpc`, selected upstream by a 10 MiB size threshold and a 64-bit
+FNV tensor hash. `--cache-max-bytes SIZE` prunes the oldest recognized files
+before the worker starts. This is a preflight bound, not a live quota, because
+upstream writes while inference is running.
+
+Upstream cache files have no authenticated checksum, no atomic temp-write/rename
+and no eviction. An interrupted write can therefore leave a partial file, and
+the filename is not a cryptographic integrity guarantee. Use
+`pocketstation cache status --dir DIR` to inspect,
+`pocketstation cache prune --dir DIR --max-bytes SIZE` to bound disk use, and
+`pocketstation cache clear --dir DIR` after an interrupted run. The tools
+only remove regular files named by exactly 16 hexadecimal digits; other files
+and symlinks are left untouched. This is an operator-managed experimental
+cache, not a durable or crash-safe store.
 
 Global options: `--backend-dir DIR`, `--allow-unverified-backend` (development
 only), `--json`.
@@ -223,6 +244,8 @@ Read [`docs/security.md`](docs/security.md) before using phones.
 - No transparent shared memory; devices contribute storage and compute.
 - No recovery, request replay, discovery, RPC encryption/authentication or GPU
   offload. Worker loss fails the request; it is not retried.
+- The upstream tensor cache is opt-in, non-atomic and has no content
+  authentication. It is not a persistent-shard store or a crash-safe cache.
 - The capability probe is read-only but unauthenticated; it checks protocol
   compatibility and coarse memory, not peer identity or inference readiness.
 - `--measure-network` adds a loopback relay and phase synchronization. Its

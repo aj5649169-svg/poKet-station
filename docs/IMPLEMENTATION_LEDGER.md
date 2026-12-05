@@ -1,6 +1,6 @@
 # Implementation ledger
 
-Last updated: 2026-12-04. This file is the persistent checkpoint.
+Last updated: 2026-12-05. This file is the persistent checkpoint.
 
 ## Current checkpoint
 
@@ -18,6 +18,8 @@ Last updated: 2026-12-04. This file is the persistent checkpoint.
   passed on documentation head `6f82cf4`.
 - Phase III base: `6f82cf47f0634a5cd40a3c0b0f7a66fcf4b45a88`.
 - Phase III code checkpoint: `6edfc2345012888ed8ca152d81b60d4439b6b1dc`.
+- Phase III cache code checkpoint: `e7b3cb6` (cache argv/env fix, bounded
+  inspector/pruner); CI result recorded below once available.
 - Phase III CI: run
   [#9](https://github.com/aj5649169-svg/poKet-station/actions/runs/47289762239),
   all three jobs passed on `6edfc23`. Run
@@ -38,14 +40,15 @@ Last updated: 2026-12-04. This file is the persistent checkpoint.
 | Gate | Status | Evidence |
 |---|---|---|
 | P0 real host distributed inference | PASS | F16 and F32: 2/3/4 workers with nonzero allocations and >=2 `GRAPH_COMPUTE` each; output equals baseline; see `docs/verification.md` |
-| P1 CLI/planner/failure handling | PASS | 25 core tests (2/3/4-node planning, exact block/input/output accounting, shortages, overflow, context, duplicate/unaligned GGUF), 4 CLI tests and 15 backend tests (network relay, phase sync, cancellation, timeout, worker loss, PID reuse, bounded pipes) |
+| P1 CLI/planner/failure handling | PASS | 60 tests: 25 core (2/3/4-node planning, exact block/input/output accounting, shortages, overflow, context, duplicate/unaligned GGUF), 9 CLI and 26 backend (network relay, phase sync, cancellation, timeout, worker loss, PID reuse, bounded pipes, cache cleanup) |
 | P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED;   rebuilt after Phase III network/session native changes, package SHA-256 `8f60934...` |
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
 | P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
 | Phase III-A network observability | CI-VERIFIED | 2/3/4 workers F16/F32, exact per-worker tx/rx and phase deltas; direct/instrumented overhead measured; run #9 green |
+| Phase III-A cache correction | HOST-VERIFIED, CI PENDING | `-c` Boolean + `LLAMA_CACHE`; cold/warm 36,864,000-byte hit avoided 36.9 MB; bounded inspector/pruner; 60 tests and full integration pass |
 | Phase III-B tensor-aware planning | HOST-VERIFIED, CI-VERIFIED | Exact block/input/output accounting and controller-input rejection; 51 unit tests; run #9 green |
-| Phase III-C capability/session identity | HOST-VERIFIED | Read-only HELLO + device-memory probe, protocol rejection, bounded responses, 51 unit tests, real status and session correlation in integration; CI pending |
+| Phase III-C capability/session identity | CI-VERIFIED | Read-only HELLO + device-memory probe, protocol rejection, bounded responses, real status and session correlation in integration; run #11 green on `cf8d86a` |
 | Phase III-F real-model integration | HOST-VERIFIED | Public TinyStories 15M Q4_0 GGUF, output identical on 1/2/3/4 workers, 2/3/4 measured traffic, 3x benchmark and real mid-decode disconnect failure; CI optional/download script |
 
 ## Phase I completion fix
@@ -169,20 +172,58 @@ Host observation: the pinned worker reported protocol `10.0.2`, one device and
 4 GiB free/total in this sandbox; probe latency was sub-millisecond after
 connect. These are capability observations, not inference or phone results.
 
+## Phase III Batch A: cache correction (2026-12-05)
+
+22a. Confirmed the defect against pinned `tools/rpc/rpc-server.cpp`: `-c` is a
+    Boolean that sets `params.use_cache`; the root comes from `LLAMA_CACHE` and
+    upstream appends `/rpc`. The old `command.arg("-c").arg(cache)` made the
+    path a positional argument and startup failed.
+22b. `worker` now validates the cache root (creates parents, rejects a regular
+    file, performs a create/remove write probe) and emits exactly `-c` plus
+    `LLAMA_CACHE=DIR`. `--cache-dir` is documented as a root, not the final
+    directory. Unit tests assert argv, environment, no positional path and
+    rejection of a regular file.
+22c. Added `pocketstation cache status|clear|prune`. The backend cache module
+    only recognizes regular files named by exactly 16 hexadecimal digits,
+    never follows symlinks and leaves other entries alone. `prune` removes
+    oldest recognized files to a preflight budget; it is not a live quota.
+22d. Real cold/warm evidence with a public F32 15M model (98,357,920 bytes):
+    both runs produced output SHA-256 `b6a73596...`; one worker's 36,864,000
+    byte tensor hit, reducing `model_loaded` traffic from 42,103,651 to
+    4,165,104 bytes and total traffic from 44,971,967 to 8,107,653 bytes. The
+    other worker had no tensor above upstream's 10 MiB threshold, so no hit is
+    claimed for it. Small TinyStories Q4_0 tensors likewise do not hit.
+22e. Upstream cache files are not atomic, not eviction-bounded and not
+    content-authenticated; the FNV filename is not cryptographic integrity.
+    The adapter exposes explicit inspection/cleanup and documents that an
+    interrupted run requires `cache clear`. No upstream source was modified.
+22f. Integration now seeds a 4 KiB cache file and an unrecognized `notes.txt`,
+    starts a real worker with `--cache-max-bytes 1KiB`, checks pruning and
+    preservation, reads `LLAMA_CACHE` from `/proc/<pid>/environ`, and checks
+    the path is absent from `/proc/<pid>/cmdline`.
+
+Host baseline: 2 vCPU, 4 GiB, load 0.00, TinyStories Q4_0 (19,077,344 bytes,
+SHA-256 `66967fbe...`), context 128, 16 tokens, one thread per worker. Local
+baseline 5.36 ms TTFT / 429.50 tok/s; direct 2 workers 21.11 ms / 131.54 tok/s;
+measured 2 workers 32.37 ms / 90.83 tok/s; 3 workers 23.74 ms / 37.81 tok/s;
+4 workers 18.96 ms / 108.89 tok/s; 3x median on 2 workers 32.03 ms / 73.37
+tok/s. Outputs were identical; more workers were slower on this 2-vCPU host.
+These are multiprocess-host observations, not phone results or speedup claims.
+
 ## Phase III Batch F: real-model integration
 
-22. Added `scripts/test-real-model.sh`: verifies a pinned public TinyStories
+23. Added `scripts/test-real-model.sh`: verifies a pinned public TinyStories
     Q4_0 GGUF hash, runs a single-device baseline and 2/3/4 workers, checks
     byte-identical output, capability/session evidence, nonzero traffic and a
     3x measured benchmark. Weights are downloaded into ignored `.tools/models`
     and are not committed or redistributed.
-23. Real-model host result: 19,077,344-byte, 6-block Q4_0 model; output
+24. Real-model host result: 19,077,344-byte, 6-block Q4_0 model; output
     `66da57bf...` identical for 1/2/3/4 workers. Allocations were 2,243,953 /
     10,915,676 B (2), 1,688,207 / 1,121,976 / 10,359,931 B (3) and
     1,121,976 / 1,121,976 / 1,121,976 / 9,793,700 B (4). The output tensor on
     the final worker dominates capacity, so extra workers barely reduce the
     largest allocation. More workers were slower on this 2-vCPU host.
-24. Added a real mid-decode disconnect test: two manual workers, wait for
+25. Added a real mid-decode disconnect test: two manual workers, wait for
     `GRAPH_COMPUTE`, kill one, require a nonzero controller exit and an empty
     success-report file. The executor reported `recv returned 0 (peer closed?)`
     and `Remote RPC server crashed or returned malformed response`. There is no
@@ -228,6 +269,8 @@ Exact revisions and license findings are in `docs/research.md`:
 ## Known limitations
 
 - No physical Android/Termux run; no multi-phone capacity or performance data.
+- The opt-in upstream tensor cache is non-atomic and not content-authenticated.
+  It is bounded only by an explicit preflight prune, not during inference.
 - RPC is unauthenticated and unencrypted. The fixed pin removes known
   memory-corruption bugs, not the trust requirement. SSH tunneling is documented
   but not exercised on phone hardware.

@@ -195,8 +195,10 @@ Operational requirements:
   operator's responsibility.
 - Android background execution, battery optimizations and OEM process killing
   are outside this threat model.
-- SSH host-key verification is manual; this repository does not configure or
-  audit the phone's SSH server.
+- The opt-in upstream tensor cache is not encrypted or authenticated. Its
+  filename is a 64-bit FNV hash, not a cryptographic checksum, and writes are
+  not atomic. Treat the cache directory as private model storage and clear it
+  after an interrupted run.
 
 ## Operational guidance
 

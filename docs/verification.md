@@ -1,6 +1,6 @@
 # Verification
 
-Date: 2026-12-04. Every result below comes from this repository at the stated
+Date: 2026-12-05. Every result below comes from this repository at the stated
 commands. Nothing here is a physical-phone result.
 
 ## Environment
@@ -231,6 +231,128 @@ an evidence-correlation label, not a secret or authentication credential.
 
 The probe speaks the protocol's native-endian framing. The supported host and
 Android ARM64 targets are little-endian; cross-endian operation is not claimed.
+
+## Phase III Batch A: cache correction and host baselines (2026-12-05)
+
+### Confirmed root cause
+
+The Phase III checkpoint passed the cache directory as a value to `-c`:
+`command.arg("-c").arg(cache)`. In the pinned `tools/rpc/rpc-server.cpp`,
+`-c` / `--cache` is a Boolean switch (lines 48-66). It sets
+`params.use_cache = true`; any following path is parsed as an unknown
+positional argument and the server exits with a usage message. Upstream reads
+the root from `LLAMA_CACHE` (line 141) and appends `rpc` (lines 224-235).
+
+### Correction
+
+`build_worker_command` now emits exactly `-c` with no value and sets
+`LLAMA_CACHE=DIR`. `--cache-dir` is documented as a root, not the final
+`rpc` directory. The command validates the path: it creates missing parents,
+rejects a regular file and performs a create/remove write probe, returning a
+usage error with the failing path. Unit tests assert the exact argv, the
+environment value, the absence of the path in argv and the rejection of a
+regular file.
+
+`test-distributed.sh` starts a real `pocketstation worker` with
+`--cache-dir target/evidence/cache-root --cache-max-bytes 1KiB`. It seeds a
+4 KiB recognized cache file and a `notes.txt` file, then asserts from
+`/proc/<pid>/environ` that `LLAMA_CACHE` is set, from `/proc/<pid>/cmdline`
+that the root is not a positional argument, that `cache-root/rpc` exists, that
+the oversized cache file was pruned and that the unrecognized file was kept.
+
+### Real cold/warm hit
+
+A public F32 `stories15M.gguf` model was used only in ignored `.tools` storage:
+
+- bytes: 98,357,920; SHA-256
+  `61b50d457809a5194818fd22e6724b456cd7bb9a6264c52c8110684c53f3704a`;
+  6 blocks, 128-token context in the test.
+- Two manual workers, one thread each, each with its own cache root.
+- Prompt `Once upon a time`, 8 output tokens, `--measure-network`.
+- Output SHA-256 on both runs:
+  `b6a73596905e09047d5e42f90a6fb08cf3c1693ff5f77140857bc683d7b32b51`.
+
+| Run | Worker | Allocated B | `model_loaded` tx B | Total tx B |
+|---|---:|---:|---:|---:|
+| cold | 51752 | 15,938,355 | 15,946,082 | 16,118,564 |
+| cold | 51753 | 44,837,110 | 42,103,651 | 44,971,967 |
+| warm | 51752 | 15,938,355 | 15,946,082 | 16,118,564 |
+| warm | 51753 | 44,837,110 | 4,165,104 | 8,107,653 |
+
+After the cold run, worker 51753 had one 36,864,000-byte cache file; worker
+51752 had none. After the warm run the second worker still had one file and
+the first still had none. This matches the upstream rule: only weights larger
+than `HASH_THRESHOLD` (10 MiB) take the hash-cache path, and only tensors in an
+assigned weight bucket are cached. The 36.8 MB tensor was loaded from the
+cache, avoiding 36,864,000 bytes of repeated weight transfer while producing
+identical output. The smaller worker's tensors were not all above the
+threshold, so no hit is claimed for them.
+
+`pocketstation cache status --dir /tmp/ps-cache2 --json` reported one file and
+36,864,000 bytes. `cache prune --dir /tmp/ps-cache2 --max-bytes 1MiB --json`
+removed that file and reported zero remaining bytes. The same tools ignore
+non-16-hex names and never follow symlinks. `--cache-max-bytes` on `worker` is
+a preflight prune only, not a live quota.
+
+### Upstream cache guarantees and limits
+
+- File name: 16 lowercase hex digits from a 64-bit FNV hash of tensor bytes.
+  This is not a cryptographic checksum or authentication.
+- No eviction, disk budget, atomic temp-write/rename, fsync or completion
+  marker. An interrupted write can leave a partial file; a later hash lookup
+  may treat it as a hit based on the file size. Operators must clear the cache
+  after an interrupted run.
+- The cache is keyed only by tensor bytes, not by model file name, quantization
+  metadata or backend revision. Changing models does not invalidate old files.
+- The pinned server does not cache tensors at or below 10 MiB, and only weights
+  use this path; activations and KV data are not cached.
+
+The adapter therefore exposes inspection, explicit clear and bounded preflight
+pruning, and documents these residual risks instead of presenting the cache as
+crash-safe or authenticated. No upstream source was modified.
+
+Proposed upstream correction, for an audited change rather than a local patch:
+write each tensor to a unique temporary file, `fsync` it, verify the byte count,
+then `rename` it to the hash name; store and verify the tensor byte length in
+the lookup; and add an explicit size budget/LRU eviction. Until such a change
+is reviewed upstream, the local cache remains opt-in and operator-cleared.
+
+### Host baseline
+
+Environment: Linux x86_64 gVisor, 2 vCPUs, 4 GiB visible RAM, load average
+0.00 before the run, llama.cpp `03813c56`, Rust 1.90.0. All workers ran on this
+one host and shared its RAM; this is `multiprocess_host`, not phone capacity.
+Model: 19,077,344-byte TinyStories Q4_0, SHA-256
+`66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739`; prompt
+`Once upon a time`, context 128, 16 output tokens, one thread per worker, all
+outputs byte-identical.
+
+| Configuration | Controller RSS B | TTFT ms | Decode tok/s | Total ms | Allocations B |
+|---|---:|---:|---:|---:|---|
+| local baseline | 8,658,944 | 5.36 | 429.50 | 40.29 | n/a |
+| direct 2 workers | 9,105,408 | 21.11 | 131.54 | 135.14 | 2,243,953 / 10,915,676 |
+| measured 2 workers | 14,462,976 | 32.37 | 90.83 | 197.51 | 2,243,953 / 10,915,676 |
+| measured 3 workers | 12,865,536 | 23.74 | 37.81 | 420.47 | 1,688,207 / 1,121,976 / 10,359,931 |
+| measured 4 workers | 17,186,816 | 18.96 | 108.89 | 156.71 | 1,121,976 / 1,121,976 / 1,121,976 / 9,793,700 |
+| 3x median, 2 workers | n/a | 32.03 | 73.37 | n/a | 2,243,953 / 10,915,676 |
+
+All distributed runs spawn fresh worker processes (`cold` process start); the
+host OS page cache is not dropped, so this is not a storage-cold measurement.
+The measured runs add the loopback relay and phase synchronization, which is
+why their RSS and TTFT exceed the direct run. More workers were slower on this
+2-vCPU host. These are single-host comparative observations, not speedup or
+phone claims.
+
+### Verification commands
+
+`cargo test --workspace --locked` passed 60 tests: 26 backend, 9 CLI and 25
+core. `cargo clippy --workspace --all-targets --locked -- -D warnings` and
+`cargo fmt --all --check` passed. `scripts/test-distributed.sh` passed F16/F32,
+2/3/4 workers, repeated network runs, capability/session assertions, cache
+argv/env and preflight checks, and all failure paths. `scripts/test-real-model.sh`
+passed the 2/3/4-worker real-model run, 3x benchmark and mid-decode disconnect
+failure. The Android package was not rebuilt for these Rust-only cache changes;
+the last package hash remains that recorded in the ledger.
 
 ### Security verification
 
