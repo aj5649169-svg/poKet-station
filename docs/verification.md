@@ -491,6 +491,12 @@ is green in CI. No alternative backend was benchmarked here.
 | Session journal | mode `0700`; record mode `0600`; `sessions list` showed the runs; `clean-cache` on a completed session was refused |
 | Interrupted session cleanup | A record forced to `started` with a seeded partial file removed 3 suspect files (36,864,042 B) and kept the unrelated `notes.txt` |
 
+### CI
+
+Run [#16](https://github.com/aj5649169-svg/poKet-station/actions/runs/47526855323) passed all three jobs on `13a2ef4`: Rust format/lint/tests,
+real host distributed inference (including the new admission, cache/journal and
+host-key assertions) and the Android ARM64 cross-build.
+
 ### Not verified
 
 - A **successful** SSH tunnel and RPC through it: this host has no `sshd`, and

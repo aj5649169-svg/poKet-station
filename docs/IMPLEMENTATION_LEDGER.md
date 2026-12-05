@@ -20,6 +20,10 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 - Phase III code checkpoint: `6edfc2345012888ed8ca152d81b60d4439b6b1dc`.
 - Phase III cache checkpoint: `4e0f9c3` (cache argv/env fix, private root,
   bounded inspector/pruner, cold/warm evidence).
+- Phase III transport CI: run
+  [#16](https://github.com/aj5649169-svg/poKet-station/actions/runs/47526855323),
+  all three jobs passed on `13a2ef4` (Rust, real host distributed inference and
+  Android ARM64 cross-build).
 - Phase III transport/admission/session code checkpoint: `1437ba6` (pinned SSH
   tunnel, preflight admission with planned vs effective allocation, private
   per-worker spawned cache roots, session journal and interrupted-run cache
