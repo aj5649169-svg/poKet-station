@@ -46,6 +46,8 @@ enum Command {
     Baseline(BaselineArgs),
     /// Run one model across two or more RPC workers.
     Run(RunArgs),
+    /// Serve several independent requests from one resident executor process.
+    Resident(ResidentArgs),
     /// Repeat a distributed run and report median timings.
     Benchmark(BenchmarkArgs),
     /// Inspect, prune or clear the pinned RPC server's tensor cache.
@@ -261,6 +263,54 @@ struct RunArgs {
 }
 
 #[derive(Debug, clap::Args)]
+struct ResidentArgs {
+    #[arg(long)]
+    model: PathBuf,
+    /// One prompt per request (repeatable). Reads stdin lines when omitted.
+    #[arg(long = "prompt")]
+    prompts: Vec<String>,
+    #[arg(long, default_value_t = 512)]
+    ctx: u32,
+    #[arg(long, default_value_t = 16)]
+    max_tokens: u32,
+    /// Maximum number of requests served in the session.
+    #[arg(long, default_value_t = 8)]
+    max_turns: usize,
+    #[arg(long, default_value_t = 2)]
+    threads: u32,
+    /// Existing worker endpoints as HOST:PORT (repeatable).
+    #[arg(long = "worker")]
+    workers: Vec<String>,
+    /// Spawn this many loopback workers for a host multiprocess run.
+    #[arg(long)]
+    spawn_workers: Option<usize>,
+    #[arg(long, default_value_t = 50052)]
+    base_port: u16,
+    /// Relative layer split, e.g. 2,1. Defaults to equal weights.
+    #[arg(long)]
+    tensor_split: Option<String>,
+    /// Deadline for one request round trip.
+    #[arg(long, default_value_t = 180)]
+    timeout: u64,
+    #[arg(long)]
+    worker_logs: Option<PathBuf>,
+    #[arg(long)]
+    allow_trusted_lan: bool,
+    #[arg(long)]
+    allow_unverified_compute: bool,
+    #[arg(long)]
+    measure_network: bool,
+    #[arg(long)]
+    skip_admission: bool,
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+    #[arg(long, value_name = "SIZE")]
+    cache_max_bytes: Option<String>,
+    #[arg(long, value_name = "DIR")]
+    session_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
 struct BenchmarkArgs {
     #[arg(long)]
     model: PathBuf,
@@ -325,6 +375,7 @@ fn main() -> ExitCode {
         Command::Plan(args) => commands::plan(&options, args),
         Command::Baseline(args) => commands::baseline(&options, args),
         Command::Run(args) => commands::run(&options, args),
+        Command::Resident(args) => commands::resident(&options, args),
         Command::Benchmark(args) => commands::benchmark(&options, args),
         Command::Cache(args) => commands::cache(&options, args),
         Command::Sessions(args) => commands::sessions(&options, args),

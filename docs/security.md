@@ -259,3 +259,25 @@ are `NOT RUN`: the host has no sshd and no phone. See `docs/verification.md`.
 5. Do not log prompts into issue reports; the CLI reports hashes and lengths.
 6. Rebuild and re-verify after changing the llama.cpp pin. Do not assume a later
    tag fixes a security issue without reading the code and the advisory.
+
+## Resident executor protocol
+
+`pocketstation resident` keeps one executor process alive and frames requests on
+its stdin. The protocol is a local framing boundary, not a security control:
+
+- The controller is the only intended writer. Frames are length-bounded
+  (4 MiB line, 1 MiB decoded prompt, 4096 tokens) and a malformed frame is
+  answered with `ERR` and counted; 32 malformed frames end the process.
+- Base64 is transport encoding, not authentication; it provides no integrity or
+  secrecy guarantee.
+- Request IDs are random 128-bit values echoed back so a reply cannot be
+  attributed to the wrong request, in the same sense as the session ID above.
+- The executor never invokes a shell, never opens a network listener, and
+  inherits no credentials. Its only inputs are the pinned backend paths, the
+  model path and the framed commands.
+- Cancellation, worker loss, a stale frame or a timeout kills the executor
+  rather than returning partial output; the next request always comes from a
+  freshly loaded process.
+- The RPC data plane used by resident sessions is the same unauthenticated,
+  unencrypted channel described above; resident mode does not change its trust
+  model.

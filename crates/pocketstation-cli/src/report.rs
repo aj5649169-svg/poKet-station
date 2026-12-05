@@ -229,6 +229,57 @@ pub struct RunReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ResidentLoadReport {
+    /// Line protocol version negotiated in READY.
+    pub protocol: u32,
+    /// Model bytes the executor reports loading once for the whole session.
+    pub model_bytes: u64,
+    pub params: u64,
+    pub model_load_ms: f64,
+    /// Relay payload per worker observed between process start and READY.
+    pub worker_tx_bytes: Vec<u64>,
+    pub worker_rx_bytes: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResidentRequestReport {
+    pub index: usize,
+    pub request_id: String,
+    pub prompt_bytes: usize,
+    pub prompt_sha256: String,
+    pub output_bytes: usize,
+    pub output_sha256: String,
+    pub output_escaped: String,
+    pub prompt_tokens: u32,
+    pub output_tokens: u32,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub decode_tokens_per_second: f64,
+    /// Relay payload per worker for this request only.
+    pub worker_tx_bytes: Vec<u64>,
+    pub worker_rx_bytes: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResidentReport {
+    pub schema: u32,
+    pub session_id: String,
+    pub mode: String,
+    pub model: ModelReport,
+    pub ctx: u32,
+    pub threads: u32,
+    pub max_tokens: u32,
+    pub network_measurement: bool,
+    pub requested_tensor_split: Vec<f32>,
+    pub admission: AdmissionReport,
+    /// Evidence that the model and context were created once for the session.
+    pub resident: ResidentLoadReport,
+    pub workers: Vec<WorkerReport>,
+    pub requests: Vec<ResidentRequestReport>,
+    pub verification: VerificationReport,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct BenchmarkReport {
     pub schema: u32,
     pub runs: usize,

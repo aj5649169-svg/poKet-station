@@ -11,6 +11,7 @@ pub mod journal;
 pub mod network;
 pub mod paths;
 pub mod process;
+pub mod resident;
 pub mod rpc_probe;
 pub mod session;
 pub mod tunnel;

@@ -508,3 +508,47 @@ host-key assertions) and the Android ARM64 cross-build.
   end to end.
 - Cache reuse for manual remote workers: the controller cannot inspect a remote
   worker's local cache, so the journal covers spawned worker caches only.
+
+## Phase III Workstream A: resident runtime (2026-12-05)
+
+### What was implemented
+
+- Native `Engine` owning the model, vocabulary, context, sampler and batch;
+  `--resident` adds a bounded line protocol while the one-shot path keeps its
+  previous stdout, markers and exit codes.
+- `GEN <id> <max_tokens> <base64>` clears KV memory (`llama_memory_clear`) and
+  resets the sampler before tokenizing, then answers `OK <id> prompt_tokens=..
+  output_tokens=.. ttft_us=.. total_us=.. bytes=.. output=<base64>`. `RESET`,
+  `PING` and `CLOSE` are supported; malformed frames get `ERR <id> <code>
+  <base64>` and are bounded.
+- Rust `ResidentSession` validates `READY 1 <session>`, enforces deadlines,
+  cancellation and worker identity, drains stderr with a 16 MiB cap and reaps
+  the child on drop.
+- CLI `resident` with admission, journal, per-worker cache roots and optional
+  relay measurement; prompts from `--prompt` or stdin.
+
+### Host results
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --locked` | PASS: 46 backend, 11 CLI, 25 core (82 total) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo fmt --all` | PASS |
+| `scripts/test-resident.sh` | PASS (fixture f32): 3 requests, one load window, repeated-prompt identity, one-shot parity, worker-loss rejection (exit 5), same-port reuse |
+| Resident load, TinyStories 15M F32, 2 workers | 543.4 ms, model_bytes 97,630,848, params 24,407,712, relay load tx 15,965,828 B + 44,865,583 B |
+| Per-request relay traffic | 210,290/169,026 B; 208,589/167,325 B; 200,466/159,202 B — each below the model size, so no reload |
+| Allocation and compute | 15,938,355 B and 44,837,110 B allocated; 6 `GRAPH_COMPUTE` per worker |
+| KV independence | prompts [A, B, A]: request 0 and request 2 output SHA-256 identical, request 1 different |
+| One-shot parity | identical escaped output after removing the one-shot CLI's single trailing newline |
+| Worker loss | killed a spawned worker mid-session: non-zero exit with worker diagnostic, then the same ports served a new session |
+| Journal | `status: completed`, `mode: resident`, output hash recorded |
+
+### Not verified
+
+- No CI run exists for this batch yet; the local results above are
+  HOST-VERIFIED only.
+- Multi-turn prefix reuse and KV reuse across requests: not implemented.
+- Physical phones, a successful SSH tunnel and Android runtime: still NOT RUN.
+- Workstreams B (authenticated remote worker evidence), C (auto-placement from
+  probed capacity), D (latency/jitter lab) and E (live hard quota) are not
+  implemented in this batch.

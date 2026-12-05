@@ -36,6 +36,12 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
   all three jobs passed on `6edfc23`. Run
   [#8](https://github.com/aj5649169-svg/poKet-station/actions/runs/47289403907)
   passed the same jobs on the preceding measured-network commit `84fc1ef`.
+- Phase III resident runtime (Workstream A) is implemented but **not yet
+  CI-verified**: native `Engine` refactor with `--resident`, line protocol v1,
+  exact per-request `llama_memory_clear`, Rust `ResidentSession`, CLI
+  `resident`, `scripts/test-resident.sh`. Local: 82 tests, Clippy `-D warnings`,
+  fmt, release build and the resident integration test PASS; see
+  `docs/verification.md`.
 - Backend: llama.cpp `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (tag `b12658`),
   MIT. The pin is outside the CVE-2026-137567 affected range.
 - Rust toolchain: 1.90.0; `Cargo.lock` committed; native manifest records both
@@ -63,6 +69,11 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 | Phase III-B pinned SSH transport | IMPLEMENTED, HOST-VERIFIED (enforcement paths) | OpenSSH with `-F /dev/null`, `StrictHostKeyChecking=yes`, pinned `known_hosts`, batch mode, loopback-only `-L`; wrong pin, missing pin and port-qualified lookup refused; closed port fails bounded. Successful tunnel NOT RUN (no sshd) |
 | Phase III-C execution admission/effective placement | HOST-VERIFIED | Shard bound uses the executed split; 2 workers: required 179,944,192 B / 216,809,344 B vs 4,294,967,296 B free, allocated 15,938,355 B / 44,837,110 B; allocation above probed free memory is refused |
 | Phase III-D persistent sessions and cache reuse | HOST-VERIFIED | Per-worker `0700` cache roots; cold 44,966,915 B vs warm 8,102,601 B worker tx (36,864,000 B file, identical output); `0700` journal with `0600` records; interrupted-run cleanup removed only post-snapshot files and completed sessions are refused |
+| Phase III-A resident runtime | IMPLEMENTED, HOST-VERIFIED (not CI-verified) | One executor process per session: single model/context load, bounded `GEN`/`RESET`/`CLOSE` frames, per-request KV clear, one-shot output parity, repeated-prompt independence, worker-loss abort and port reuse; see `docs/verification.md` |
+| Phase III-B remote worker evidence | NOT STARTED | Pinned tunnel exists; remote probe helper and evidence classification not implemented |
+| Phase III-C adaptive auto-placement | NOT STARTED | Admission uses the operator-provided split; no split derived from probed capacity and no constrained-budget seam |
+| Phase III-D network latency lab | NOT STARTED | Relay counts bytes; no RTT percentiles or bounded latency/jitter/bandwidth impairment |
+| Phase III-E resource control | PARTIAL | Preflight cache prune and admission exist; no live hard quota or concurrent-cleanup guard test |
 | Phase III-F real-model integration | HOST-VERIFIED | Public TinyStories 15M Q4_0 GGUF, output identical on 1/2/3/4 workers, 2/3/4 measured traffic, 3x benchmark and real mid-decode disconnect failure; CI optional/download script |
 
 ## Phase I completion fix
@@ -243,6 +254,45 @@ These are multiprocess-host observations, not phone results or speedup claims.
     success-report file. The executor reported `recv returned 0 (peer closed?)`
     and `Remote RPC server crashed or returned malformed response`. There is no
     replay, retry or migration; recovery remains explicit failure.
+
+## Phase III Batch G: resident runtime (2026-12-05)
+
+Workstream A is implemented end to end; B, C, D and E are not started, and the
+stretch items and phone readiness were not attempted in this batch.
+
+- **Native (`native/pocketstation-exec.cpp`).** All resources moved into one
+  `Engine` (model, vocab, context, sampler, batch). `--resident` serves
+  `GEN`, `RESET`, `PING` and `CLOSE` on stdin and answers with `READY`/`OK`/
+  `RESET`/`PONG`/`BYE`/`ERR` frames. Limits: 4 MiB request lines, 1 MiB prompts,
+  4096 tokens per request, 32-hex request IDs, 32 malformed frames before exit,
+  1024 requests by default. Each `GEN` calls `llama_memory_clear(...)` and resets
+  the sampler, so context state never crosses requests; the one-shot path shares
+  the same engine and keeps its byte-identical stdout and markers.
+- **Rust (`crates/pocketstation-backend/src/resident.rs`).** `ResidentSession`
+  spawns a pinned executor, drains stderr bounded, reads stdout through a
+  bounded frame reader on a backpressured channel, validates version, session
+  ID, request ID and declared byte count, enforces startup and per-request
+  deadlines, checks spawned worker identity between frames, and kills the
+  executor on cancel, worker loss, timeout or protocol error. Drop always
+  reaps the child.
+- **CLI (`resident`).** Prompts come from repeated `--prompt` or stdin lines;
+  setup, admission, journal, cache roots and verification rules match `run`.
+  The report records one load window (`worker_tx_bytes` up to READY), per-request
+  prompt/output hashes, tokens, TTFT, decode rate and relay deltas.
+- **Host evidence.** TinyStories 15M F32, 2 spawned workers, 3 requests:
+  load 543.4 ms carrying 15,965,828 B + 44,865,583 B once; request windows
+  ~200 KB / ~160 KB; allocated 15,938,355 B and 44,837,110 B with 6
+  `GRAPH_COMPUTE` each; request 0 and request 2 (same prompt) identical across an
+  intervening different prompt; output matched `run` after normalizing the
+  one-shot CLI's trailing newline.
+- **Failure paths.** Killing a spawned worker mid-session exited the session
+  non-zero with a worker diagnostic, and a second session then reused the same
+  ports, proving no executor or worker survived.
+- **Documented limitations.** There is no multi-turn prefix/KV reuse: clearing
+  KV per request is deliberate independence, and caching a conversation prefix
+  remains future work. The protocol is framing, not authentication; the RPC
+  data plane is unchanged. One-shot stdout keeps its trailing newline while the
+  resident report carries model bytes only.
 
 ## Verified findings
 

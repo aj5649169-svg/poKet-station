@@ -161,6 +161,9 @@ pocketstation baseline   --model FILE --prompt TEXT [--ctx N] [--max-tokens N]
 pocketstation run        --model FILE --prompt TEXT (--worker HOST:PORT ... | --spawn-workers N)
                          [--cache-dir DIR [--cache-max-bytes SIZE]] [--session-dir DIR]
                          [--skip-admission] [--measure-network]
+pocketstation resident   --model FILE (--prompt TEXT ... | stdin lines) (--worker ... | --spawn-workers N)
+                         [--max-turns N] [--cache-dir DIR] [--session-dir DIR]
+                         [--skip-admission] [--measure-network] [--json]
 pocketstation benchmark  --model FILE --prompt TEXT --spawn-workers N [--runs N]
 pocketstation cache      status|clear|prune --dir DIR [--max-bytes SIZE] [--json]
 pocketstation sessions   list|inspect|clean-cache --dir DIR [ID]
@@ -179,6 +182,15 @@ synchronized native phase markers; it reports exact per-worker transmit/receive
 bytes for RPC setup, model distribution, context allocation, prefill and decode,
 plus proxy connection time and native RPC registration time. The relay is
 byte-transparent and does not authenticate or encrypt the pinned RPC channel.
+
+`resident` keeps one executor process alive for the whole session. It probes,
+admits and spawns workers exactly like `run`, then loads the model and creates
+the llama.cpp context once. Each request is framed on stdin (`GEN <id>
+<max_tokens> <base64-prompt>`), clears KV memory before its prompt and returns
+bounded output; weights are not transferred again. Requests are therefore
+independent, not a shared conversation: a repeated prompt reproduces identical
+bytes even after an intervening different prompt. One model load is reported
+once, and the session journal records `mode: resident`.
 
 Each invocation also receives a 128-bit session ID. It is written to the report,
 passed to spawned workers, and echoed by the native executor; a metric from a

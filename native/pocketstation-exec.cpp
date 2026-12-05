@@ -5,8 +5,17 @@
 // performs greedy decoding. It never chooses a silent local fallback: if RPC
 // registration fails, or no RPC device exists, it exits non-zero.
 //
+// Two lifecycle modes share one engine:
+//
+//  * one-shot (default): load, generate one prompt to stdout, exit. This is the
+//    regression baseline used by `baseline`, `run` and `benchmark`.
+//  * resident (`--resident`): load the model and create the context once, then
+//    serve independent requests from stdin until CLOSE or EOF. Each request
+//    clears llama.cpp's KV memory first, so requests are independent; weights
+//    stay resident and are never transferred again.
+//
 // Inference, tensor placement and kernels belong to upstream llama.cpp/ggml.
-// This file contains only argument handling, lifecycle and reporting.
+// This file contains only argument handling, lifecycle, framing and reporting.
 
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
@@ -39,6 +48,15 @@ constexpr int EXIT_CONTEXT = 4;
 constexpr int EXIT_EVAL = 5;
 constexpr int EXIT_RPC = 6;
 
+// Resident protocol bounds. The controller enforces the same limits; these
+// exist so a malformed or hostile writer cannot exhaust this process.
+constexpr size_t MAX_LINE_BYTES = 4u * 1024u * 1024u;
+constexpr size_t MAX_PROMPT_BYTES = 1024u * 1024u;
+constexpr int32_t MAX_TOKENS_LIMIT = 4096;
+constexpr int32_t MAX_REQUESTS_LIMIT = 100000;
+constexpr int32_t MAX_INVALID_REQUESTS = 32;
+constexpr int32_t RESIDENT_PROTOCOL_VERSION = 1;
+
 struct Args {
     std::string model;
     std::string prompt;
@@ -49,6 +67,8 @@ struct Args {
     std::vector<float> tensor_split;
     bool baseline = false;
     bool phase_sync = false;
+    bool resident = false;
+    int32_t max_requests = 1024;
 };
 
 bool g_phase_sync = false;
@@ -69,11 +89,11 @@ void emit_phase(const char * phase, int64_t start_us) {
 
 void usage(const char * argv0) {
     std::fprintf(stderr,
-        "Usage: %s --model PATH --prompt TEXT [options]\n"
+        "Usage: %s --model PATH (--prompt TEXT | --resident) [options]\n"
         "\n"
         "options:\n"
         "  --model PATH           GGUF model file (required)\n"
-        "  --prompt TEXT          prompt bytes (required)\n"
+        "  --prompt TEXT          prompt bytes (required unless --resident)\n"
         "  --ctx N                context size (default 512)\n"
         "  --max-tokens N         maximum generated tokens (default 32)\n"
         "  --threads N            CPU threads for local work (default 2)\n"
@@ -81,15 +101,26 @@ void usage(const char * argv0) {
         "  --tensor-split CSV     relative per-RPC-device weights, e.g. 1,1\n"
         "  --baseline             run on the local CPU only, no RPC devices\n"
         "  --phase-sync           wait for a controller ack at each phase marker\n"
-        "  --version              print build identity and exit\n",
+        "  --resident             serve independent requests on stdin\n"
+        "  --max-requests N       resident request limit (default 1024)\n"
+        "  --version              print build identity and exit\n"
+        "\n"
+        "resident protocol (line oriented, version 1):\n"
+        "  controller -> executor: GEN <id> <max_tokens> <base64-prompt>\n"
+        "                          RESET <id> | PING <id> | CLOSE <id>\n"
+        "  executor -> controller: READY 1 <session> model_bytes=.. params=.. load_us=..\n"
+        "                          OK <id> prompt_tokens=.. output_tokens=..\n"
+        "                             ttft_us=.. total_us=.. bytes=.. output=<base64>\n"
+        "                          RESET <id> ok | PONG <id> | BYE <id>\n"
+        "                          ERR <id> <code> <base64-message>\n",
         argv0);
 }
 
-bool parse_i32(const char * text, int32_t & value) {
+bool parse_i32(const char * text, int32_t & value, int32_t maximum) {
     char * end = nullptr;
     errno = 0;
     const long parsed = std::strtol(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0' || parsed < 0 || parsed > 1000000) {
+    if (errno != 0 || end == text || *end != '\0' || parsed < 0 || parsed > maximum) {
         return false;
     }
     value = static_cast<int32_t>(parsed);
@@ -116,13 +147,16 @@ bool parse_args(int argc, char ** argv, Args & args) {
             args.prompt = value;
         } else if (arg == "--ctx") {
             const char * value = next("--ctx");
-            if (!value || !parse_i32(value, args.ctx) || args.ctx <= 0) return false;
+            if (!value || !parse_i32(value, args.ctx, 1000000) || args.ctx <= 0) return false;
         } else if (arg == "--max-tokens") {
             const char * value = next("--max-tokens");
-            if (!value || !parse_i32(value, args.max_tokens) || args.max_tokens <= 0) return false;
+            if (!value || !parse_i32(value, args.max_tokens, MAX_TOKENS_LIMIT) || args.max_tokens <= 0) return false;
         } else if (arg == "--threads") {
             const char * value = next("--threads");
-            if (!value || !parse_i32(value, args.threads) || args.threads <= 0) return false;
+            if (!value || !parse_i32(value, args.threads, 1024) || args.threads <= 0) return false;
+        } else if (arg == "--max-requests") {
+            const char * value = next("--max-requests");
+            if (!value || !parse_i32(value, args.max_requests, MAX_REQUESTS_LIMIT) || args.max_requests <= 0) return false;
         } else if (arg == "--rpc") {
             const char * value = next("--rpc");
             if (!value) return false;
@@ -149,6 +183,8 @@ bool parse_args(int argc, char ** argv, Args & args) {
             args.baseline = true;
         } else if (arg == "--phase-sync") {
             args.phase_sync = true;
+        } else if (arg == "--resident") {
+            args.resident = true;
         } else if (arg == "--version") {
             std::printf("pocketstation-exec %s (llama.cpp pin %s)\n", POCKETSTATION_VERSION, POCKETSTATION_LLAMA_PIN);
             std::exit(0);
@@ -160,11 +196,20 @@ bool parse_args(int argc, char ** argv, Args & args) {
             return false;
         }
     }
-    if (args.model.empty() || args.prompt.empty()) {
+    if (args.model.empty()) {
+        return false;
+    }
+    if (!args.resident && args.prompt.empty()) {
         return false;
     }
     if (args.baseline && !args.rpc.empty()) {
         std::fprintf(stderr, "pocketstation-exec: --baseline cannot be combined with --rpc\n");
+        return false;
+    }
+    if (args.resident && args.phase_sync) {
+        // Phase barriers read an ack byte from stdin, which would corrupt the
+        // resident command stream.
+        std::fprintf(stderr, "pocketstation-exec: --phase-sync is not supported with --resident\n");
         return false;
     }
     if (!args.rpc.empty() && !args.tensor_split.empty() && args.tensor_split.size() != args.rpc.size()) {
@@ -184,6 +229,102 @@ bool valid_session_id(const char * value) {
         }
     }
     return true;
+}
+
+const char * session_id_text() {
+    const char * session_id = std::getenv("POCKETSTATION_SESSION_ID");
+    if (!valid_session_id(session_id)) {
+        return "unknown";
+    }
+    return session_id;
+}
+
+// ---------------------------------------------------------------- base64
+// Encoding only. This is framing, not authentication or encryption.
+constexpr char B64_ALPHABET[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64_encode(const unsigned char * data, size_t size) {
+    std::string out;
+    out.reserve(((size + 2) / 3) * 4);
+    for (size_t i = 0; i < size; i += 3) {
+        const uint32_t b0 = data[i];
+        const uint32_t b1 = i + 1 < size ? data[i + 1] : 0;
+        const uint32_t b2 = i + 2 < size ? data[i + 2] : 0;
+        const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(B64_ALPHABET[(triple >> 18) & 0x3f]);
+        out.push_back(B64_ALPHABET[(triple >> 12) & 0x3f]);
+        out.push_back(i + 1 < size ? B64_ALPHABET[(triple >> 6) & 0x3f] : '=');
+        out.push_back(i + 2 < size ? B64_ALPHABET[triple & 0x3f] : '=');
+    }
+    return out;
+}
+
+bool base64_decode(const std::string & text, std::string & out) {
+    if (text.size() % 4 != 0) {
+        return false;
+    }
+    out.clear();
+    out.reserve((text.size() / 4) * 3);
+    for (size_t i = 0; i < text.size(); i += 4) {
+        int values[4] = {0, 0, 0, 0};
+        int padding = 0;
+        for (int j = 0; j < 4; ++j) {
+            const char c = text[i + j];
+            if (c == '=') {
+                if (i + 4 != text.size() || j < 2) {
+                    return false;
+                }
+                ++padding;
+                continue;
+            }
+            if (padding > 0) {
+                return false;
+            }
+            const char * found = std::strchr(B64_ALPHABET, c);
+            if (found == nullptr) {
+                return false;
+            }
+            values[j] = static_cast<int>(found - B64_ALPHABET);
+        }
+        const uint32_t triple = (static_cast<uint32_t>(values[0]) << 18) |
+                                (static_cast<uint32_t>(values[1]) << 12) |
+                                (static_cast<uint32_t>(values[2]) << 6) |
+                                static_cast<uint32_t>(values[3]);
+        out.push_back(static_cast<char>((triple >> 16) & 0xff));
+        if (padding < 2) {
+            out.push_back(static_cast<char>((triple >> 8) & 0xff));
+        }
+        if (padding < 1) {
+            out.push_back(static_cast<char>(triple & 0xff));
+        }
+    }
+    return true;
+}
+
+// ------------------------------------------------------------ line reader
+enum class ReadResult { Line, TooLong, Eof };
+
+ReadResult read_line_bounded(std::string & line) {
+    line.clear();
+    int c = std::fgetc(stdin);
+    if (c == EOF) {
+        return ReadResult::Eof;
+    }
+    while (c != EOF) {
+        if (c == '\n') {
+            return ReadResult::Line;
+        }
+        if (line.size() >= MAX_LINE_BYTES) {
+            while (c != EOF && c != '\n') {
+                c = std::fgetc(stdin);
+            }
+            return ReadResult::TooLong;
+        }
+        line.push_back(static_cast<char>(c));
+        c = std::fgetc(stdin);
+    }
+    return ReadResult::Line;
 }
 
 bool batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens, int32_t n_tokens, llama_pos pos_0) {
@@ -213,6 +354,433 @@ void report_device(int index, ggml_backend_dev_t device) {
         "\"free_bytes\":%zu,\"total_bytes\":%zu}\n",
         index, name ? name : "unknown", description ? description : "unknown",
         free_bytes, total_bytes);
+    std::fflush(stderr);
+}
+
+struct GenResult {
+    int32_t prompt_tokens = 0;
+    int32_t output_tokens = 0;
+    int64_t ttft_us = 0;
+    int64_t total_us = 0;
+};
+
+// One owner for every native resource. Load once, generate many times, free
+// exactly once in destruction.
+struct Engine {
+    llama_model * model = nullptr;
+    const llama_vocab * vocab = nullptr;
+    llama_context * ctx = nullptr;
+    llama_sampler * sampler = nullptr;
+    llama_batch_ext * batch = nullptr;
+    bool backend_initialized = false;
+    // Phase markers stay relative to process start in both modes.
+    int64_t phase_origin = 0;
+
+    ~Engine() {
+        if (batch != nullptr) {
+            llama_batch_ext_free(batch);
+            batch = nullptr;
+        }
+        if (sampler != nullptr) {
+            llama_sampler_free(sampler);
+            sampler = nullptr;
+        }
+        if (ctx != nullptr) {
+            llama_free(ctx);
+            ctx = nullptr;
+        }
+        if (model != nullptr) {
+            llama_model_free(model);
+            model = nullptr;
+            vocab = nullptr;
+        }
+        if (backend_initialized) {
+            llama_backend_free();
+            backend_initialized = false;
+        }
+    }
+
+    bool load(const Args & args, int64_t phase_origin_us, int & exit_code) {
+        phase_origin = phase_origin_us;
+        llama_backend_init();
+        backend_initialized = true;
+
+        std::vector<ggml_backend_reg_t> registrations;
+        std::vector<ggml_backend_dev_t> devices;
+        for (size_t rpc_index = 0; rpc_index < args.rpc.size(); ++rpc_index) {
+            const std::string & endpoint = args.rpc[rpc_index];
+            const int64_t rpc_start_us = ggml_time_us();
+            ggml_backend_reg_t registration = ggml_backend_rpc_add_server(endpoint.c_str());
+            if (registration == nullptr) {
+                std::fprintf(stderr,
+                    "pocketstation-exec: RPC worker %s did not answer or is incompatible\n",
+                    endpoint.c_str());
+                exit_code = EXIT_RPC;
+                return false;
+            }
+            const size_t device_count = ggml_backend_reg_dev_count(registration);
+            if (device_count == 0) {
+                std::fprintf(stderr,
+                    "pocketstation-exec: RPC worker %s exposed no devices\n", endpoint.c_str());
+                exit_code = EXIT_RPC;
+                return false;
+            }
+            for (size_t index = 0; index < device_count; ++index) {
+                devices.push_back(ggml_backend_reg_dev_get(registration, index));
+            }
+            std::fprintf(stderr,
+                "POCKETSTATION_RPC_SETUP {\"index\":%zu,\"elapsed_us\":%lld}\n",
+                rpc_index, static_cast<long long>(ggml_time_us() - rpc_start_us));
+            registrations.push_back(registration);
+        }
+        emit_phase("rpc_ready", phase_origin);
+        if (!args.rpc.empty() && devices.empty()) {
+            std::fprintf(stderr, "pocketstation-exec: no RPC devices registered\n");
+            exit_code = EXIT_RPC;
+            return false;
+        }
+        for (size_t index = 0; index < devices.size(); ++index) {
+            report_device(static_cast<int>(index), devices[index]);
+        }
+
+        std::vector<ggml_backend_dev_t> terminated = devices;
+        terminated.push_back(nullptr);
+
+        llama_model_params model_params = llama_model_default_params();
+        if (!args.baseline) {
+            model_params.devices = terminated.data();
+            model_params.n_gpu_layers = 999;
+            model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            if (!args.tensor_split.empty()) {
+                static std::vector<float> split;
+                split.assign(llama_max_devices(), 0.0f);
+                for (size_t index = 0; index < args.tensor_split.size() && index < split.size(); ++index) {
+                    split[index] = args.tensor_split[index];
+                }
+                model_params.tensor_split = split.data();
+            }
+        } else {
+            model_params.n_gpu_layers = 0;
+            model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+        }
+
+        model = llama_model_load_from_file(args.model.c_str(), model_params);
+        if (model == nullptr) {
+            std::fprintf(stderr, "pocketstation-exec: unable to load model %s\n", args.model.c_str());
+            exit_code = EXIT_MODEL;
+            return false;
+        }
+        emit_phase("model_loaded", phase_origin);
+
+        vocab = llama_model_get_vocab(model);
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx = static_cast<uint32_t>(args.ctx);
+        ctx_params.n_batch = static_cast<uint32_t>(args.ctx);
+        ctx_params.n_ubatch = static_cast<uint32_t>(args.ctx);
+        ctx_params.n_threads = args.threads;
+        ctx_params.n_threads_batch = args.threads;
+        ctx_params.no_perf = false;
+        ctx = llama_init_from_model(model, ctx_params);
+        if (ctx == nullptr) {
+            std::fprintf(stderr, "pocketstation-exec: failed to create context\n");
+            exit_code = EXIT_CONTEXT;
+            return false;
+        }
+
+        llama_sampler_chain_params sampler_params = llama_sampler_chain_default_params();
+        sampler_params.no_perf = false;
+        sampler = llama_sampler_chain_init(sampler_params);
+        llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
+        emit_phase("context_ready", phase_origin);
+
+        batch = llama_batch_ext_init(ctx);
+        if (batch == nullptr) {
+            std::fprintf(stderr, "pocketstation-exec: failed to allocate the batch\n");
+            exit_code = EXIT_EVAL;
+            return false;
+        }
+        return true;
+    }
+
+    /// Clear the KV memory so the next request starts from an empty context.
+    /// Weights stay resident.
+    void reset_context() {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        llama_sampler_reset(sampler);
+    }
+
+    /// Run one greedy decode. Prompt bytes are copied into the returned text
+    /// when `text` is non-null; otherwise each piece is written to stdout.
+    bool generate(const char * prompt_data, size_t prompt_len, int32_t max_tokens,
+                  int32_t ctx_size, std::string * text, GenResult & result, int & exit_code) {
+        reset_context();
+
+        const int n_prompt = -llama_tokenize(vocab, prompt_data, prompt_len, nullptr, 0, true, true);
+        if (n_prompt <= 0) {
+            std::fprintf(stderr, "pocketstation-exec: failed to tokenize prompt\n");
+            exit_code = EXIT_CONTEXT;
+            return false;
+        }
+        if (n_prompt >= ctx_size) {
+            std::fprintf(stderr,
+                "pocketstation-exec: prompt has %d tokens but context is %d; increase --ctx\n",
+                n_prompt, ctx_size);
+            exit_code = EXIT_CONTEXT;
+            return false;
+        }
+        std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_prompt));
+        if (llama_tokenize(vocab, prompt_data, prompt_len, prompt_tokens.data(),
+                           prompt_tokens.size(), true, true) < 0) {
+            std::fprintf(stderr, "pocketstation-exec: failed to tokenize prompt\n");
+            exit_code = EXIT_CONTEXT;
+            return false;
+        }
+        if (!batch_set_tokens(batch, prompt_tokens.data(), n_prompt, 0)) {
+            std::fprintf(stderr, "pocketstation-exec: failed to build the prompt batch\n");
+            exit_code = EXIT_EVAL;
+            return false;
+        }
+        int32_t n_tokens = n_prompt;
+        int32_t n_pos = 0;
+
+        if (llama_model_has_encoder(model)) {
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, batch)) {
+                std::fprintf(stderr, "pocketstation-exec: encoder evaluation failed\n");
+                exit_code = EXIT_EVAL;
+                return false;
+            }
+            llama_token decoder_start = llama_model_decoder_start_token(model);
+            if (decoder_start == LLAMA_TOKEN_NULL) {
+                decoder_start = llama_vocab_bos(vocab);
+            }
+            if (!batch_set_tokens(batch, &decoder_start, 1, 0)) {
+                std::fprintf(stderr, "pocketstation-exec: failed to build the decoder batch\n");
+                exit_code = EXIT_EVAL;
+                return false;
+            }
+            n_tokens = 1;
+            emit_phase("prefill_done", phase_origin);
+        }
+
+        const int64_t start_us = ggml_time_us();
+        int64_t ttft_us = -1;
+        bool prefill_done = llama_model_has_encoder(model) != 0;
+        int32_t decoded = 0;
+        const int32_t limit = n_prompt + max_tokens;
+
+        while (n_pos + n_tokens < limit) {
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
+                std::fprintf(stderr, "pocketstation-exec: decode failed\n");
+                exit_code = EXIT_EVAL;
+                return false;
+            }
+            if (!prefill_done) {
+                emit_phase("prefill_done", phase_origin);
+                prefill_done = true;
+            }
+            n_pos += n_tokens;
+            const llama_token token = llama_sampler_sample(sampler, ctx, -1);
+            if (ttft_us < 0) {
+                ttft_us = ggml_time_us() - start_us;
+            }
+            if (llama_vocab_is_eog(vocab, token)) {
+                break;
+            }
+            char buffer[256];
+            const int length = llama_token_to_piece(vocab, token, buffer, sizeof(buffer), 0, true);
+            if (length < 0) {
+                std::fprintf(stderr, "pocketstation-exec: failed to convert token\n");
+                exit_code = EXIT_EVAL;
+                return false;
+            }
+            if (text != nullptr) {
+                text->append(buffer, static_cast<size_t>(length));
+            } else if (std::fwrite(buffer, 1, static_cast<size_t>(length), stdout) != static_cast<size_t>(length)) {
+                std::fprintf(stderr, "pocketstation-exec: failed to write output token\n");
+                exit_code = EXIT_EVAL;
+                return false;
+            }
+            if (text == nullptr) {
+                std::fflush(stdout);
+            }
+            decoded += 1;
+            if (decoded >= max_tokens) {
+                break;
+            }
+            if (!batch_set_tokens(batch, &token, 1, n_pos)) {
+                std::fprintf(stderr, "pocketstation-exec: failed to build the decode batch\n");
+                exit_code = EXIT_EVAL;
+                return false;
+            }
+            n_tokens = 1;
+        }
+        result.ttft_us = ttft_us < 0 ? ggml_time_us() - start_us : ttft_us;
+        result.total_us = ggml_time_us() - start_us;
+        result.prompt_tokens = n_prompt;
+        result.output_tokens = decoded;
+        emit_phase("decode_done", phase_origin);
+        return true;
+    }
+};
+
+bool valid_request_id(const std::string & id) {
+    if (id.size() != 32) {
+        return false;
+    }
+    for (const char c : id) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void send_error(const std::string & id, int code, const std::string & message) {
+    const std::string encoded = base64_encode(
+        reinterpret_cast<const unsigned char *>(message.data()), message.size());
+    std::printf("ERR %s %d %s\n", id.empty() ? "-" : id.c_str(), code, encoded.c_str());
+    std::fflush(stdout);
+}
+
+/// Tokenize `line` into at most `max_fields` whitespace-separated fields.
+std::vector<std::string> split_fields(const std::string & line, size_t max_fields) {
+    std::vector<std::string> fields;
+    size_t start = 0;
+    while (start <= line.size() && fields.size() < max_fields) {
+        while (start < line.size() && std::isspace(static_cast<unsigned char>(line[start]))) {
+            ++start;
+        }
+        if (start >= line.size()) {
+            break;
+        }
+        size_t end = start;
+        while (end < line.size() && !std::isspace(static_cast<unsigned char>(line[end]))) {
+            ++end;
+        }
+        fields.push_back(line.substr(start, end - start));
+        start = end;
+    }
+    return fields;
+}
+
+int run_resident(Engine & engine, const Args & args, int64_t process_start_us) {
+    const char * session_id = session_id_text();
+    std::printf("READY %d %s model_bytes=%llu params=%llu load_us=%lld\n",
+        RESIDENT_PROTOCOL_VERSION, session_id,
+        static_cast<unsigned long long>(llama_model_size(engine.model)),
+        static_cast<unsigned long long>(llama_model_n_params(engine.model)),
+        static_cast<long long>(ggml_time_us() - process_start_us));
+    std::fflush(stdout);
+
+    int32_t served = 0;
+    int32_t invalid = 0;
+    for (;;) {
+        std::string line;
+        const ReadResult read = read_line_bounded(line);
+        if (read == ReadResult::Eof) {
+            return 0;
+        }
+        if (read == ReadResult::TooLong) {
+            send_error("", EXIT_USAGE, "request line exceeds the protocol limit");
+            if (++invalid > MAX_INVALID_REQUESTS) {
+                return EXIT_USAGE;
+            }
+            continue;
+        }
+        const std::vector<std::string> fields = split_fields(line, 4);
+        if (fields.empty()) {
+            continue;
+        }
+        const std::string & command = fields[0];
+        const std::string id = fields.size() > 1 ? fields[1] : std::string();
+        if (command == "CLOSE") {
+            if (!valid_request_id(id)) {
+                send_error(id, EXIT_USAGE, "invalid request id");
+                continue;
+            }
+            std::printf("BYE %s\n", id.c_str());
+            std::fflush(stdout);
+            return 0;
+        }
+        if (command == "PING") {
+            if (!valid_request_id(id)) {
+                send_error(id, EXIT_USAGE, "invalid request id");
+                continue;
+            }
+            std::printf("PONG %s\n", id.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        if (command == "RESET") {
+            if (!valid_request_id(id)) {
+                send_error(id, EXIT_USAGE, "invalid request id");
+                continue;
+            }
+            engine.reset_context();
+            std::printf("RESET %s ok\n", id.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        if (command != "GEN") {
+            send_error(id, EXIT_USAGE, "unknown command");
+            if (++invalid > MAX_INVALID_REQUESTS) {
+                return EXIT_USAGE;
+            }
+            continue;
+        }
+        if (!valid_request_id(id)) {
+            send_error(id, EXIT_USAGE, "invalid request id");
+            continue;
+        }
+        int32_t max_tokens = 0;
+        if (fields.size() != 4 || !parse_i32(fields[2].c_str(), max_tokens, MAX_TOKENS_LIMIT) || max_tokens <= 0) {
+            send_error(id, EXIT_USAGE, "GEN needs <id> <max_tokens> <base64-prompt>");
+            if (++invalid > MAX_INVALID_REQUESTS) {
+                return EXIT_USAGE;
+            }
+            continue;
+        }
+        std::string prompt;
+        if (!base64_decode(fields[3], prompt) || prompt.size() > MAX_PROMPT_BYTES) {
+            send_error(id, EXIT_USAGE, "prompt is not valid base64 within the size limit");
+            if (++invalid > MAX_INVALID_REQUESTS) {
+                return EXIT_USAGE;
+            }
+            continue;
+        }
+        if (served >= args.max_requests) {
+            send_error(id, EXIT_USAGE, "resident request limit reached");
+            return EXIT_USAGE;
+        }
+
+        std::string text;
+        GenResult result;
+        int exit_code = 0;
+        if (!engine.generate(prompt.data(), prompt.size(), max_tokens, args.ctx, &text, result, exit_code)) {
+            send_error(id, exit_code, "generation failed");
+            // A failed generation may leave uncertain context state. Clear it
+            // so the next independent request cannot inherit corruption.
+            engine.reset_context();
+            if (++invalid > MAX_INVALID_REQUESTS) {
+                return exit_code;
+            }
+            continue;
+        }
+        const std::string encoded = base64_encode(
+            reinterpret_cast<const unsigned char *>(text.data()), text.size());
+        std::printf("OK %s prompt_tokens=%d output_tokens=%d ttft_us=%lld total_us=%lld bytes=%zu output=%s\n",
+            id.c_str(), result.prompt_tokens, result.output_tokens,
+            static_cast<long long>(result.ttft_us), static_cast<long long>(result.total_us),
+            text.size(), encoded.c_str());
+        std::fflush(stdout);
+        std::fprintf(stderr,
+            "POCKETSTATION_REQUEST {\"session_id\":\"%s\",\"request_id\":\"%s\","
+            "\"prompt_tokens\":%d,\"output_tokens\":%d,\"ttft_us\":%lld,\"total_us\":%lld}\n",
+            session_id, id.c_str(), result.prompt_tokens, result.output_tokens,
+            static_cast<long long>(result.ttft_us), static_cast<long long>(result.total_us));
+        std::fflush(stderr);
+        ++served;
+    }
 }
 
 } // namespace
@@ -229,253 +797,31 @@ int main(int argc, char ** argv) {
     g_phase_sync = args.phase_sync;
     emit_phase("start", process_start_us);
 
-    llama_backend_init();
-
-    std::vector<ggml_backend_reg_t> registrations;
-    std::vector<ggml_backend_dev_t> devices;
-    for (size_t rpc_index = 0; rpc_index < args.rpc.size(); ++rpc_index) {
-        const std::string & endpoint = args.rpc[rpc_index];
-        const int64_t rpc_start_us = ggml_time_us();
-        ggml_backend_reg_t registration = ggml_backend_rpc_add_server(endpoint.c_str());
-        if (registration == nullptr) {
-            std::fprintf(stderr,
-                "pocketstation-exec: RPC worker %s did not answer or is incompatible\n",
-                endpoint.c_str());
-            llama_backend_free();
-            return EXIT_RPC;
-        }
-        const size_t device_count = ggml_backend_reg_dev_count(registration);
-        if (device_count == 0) {
-            std::fprintf(stderr,
-                "pocketstation-exec: RPC worker %s exposed no devices\n", endpoint.c_str());
-            llama_backend_free();
-            return EXIT_RPC;
-        }
-        for (size_t index = 0; index < device_count; ++index) {
-            devices.push_back(ggml_backend_reg_dev_get(registration, index));
-        }
-        std::fprintf(stderr,
-            "POCKETSTATION_RPC_SETUP {\"index\":%zu,\"elapsed_us\":%lld}\n",
-            rpc_index, static_cast<long long>(ggml_time_us() - rpc_start_us));
-        registrations.push_back(registration);
-    }
-    emit_phase("rpc_ready", process_start_us);
-    if (!args.rpc.empty() && devices.empty()) {
-        std::fprintf(stderr, "pocketstation-exec: no RPC devices registered\n");
-        llama_backend_free();
-        return EXIT_RPC;
+    Engine engine;
+    int exit_code = 0;
+    if (!engine.load(args, process_start_us, exit_code)) {
+        return exit_code;
     }
 
-    for (size_t index = 0; index < devices.size(); ++index) {
-        report_device(static_cast<int>(index), devices[index]);
+    if (args.resident) {
+        return run_resident(engine, args, process_start_us);
     }
 
-    std::vector<ggml_backend_dev_t> terminated = devices;
-    terminated.push_back(nullptr);
-
-    llama_model_params model_params = llama_model_default_params();
-    if (!args.baseline) {
-        model_params.devices = terminated.data();
-        model_params.n_gpu_layers = 999;
-        model_params.split_mode = LLAMA_SPLIT_MODE_LAYER;
-        if (!args.tensor_split.empty()) {
-            static std::vector<float> split;
-            split.assign(llama_max_devices(), 0.0f);
-            for (size_t index = 0; index < args.tensor_split.size() && index < split.size(); ++index) {
-                split[index] = args.tensor_split[index];
-            }
-            model_params.tensor_split = split.data();
-        }
-    } else {
-        model_params.n_gpu_layers = 0;
-        model_params.split_mode = LLAMA_SPLIT_MODE_NONE;
+    GenResult result;
+    if (!engine.generate(args.prompt.data(), args.prompt.size(), args.max_tokens,
+                         args.ctx, nullptr, result, exit_code)) {
+        return exit_code;
     }
-
-    llama_model * model = llama_model_load_from_file(args.model.c_str(), model_params);
-    if (model == nullptr) {
-        std::fprintf(stderr, "pocketstation-exec: unable to load model %s\n", args.model.c_str());
-        llama_backend_free();
-        return EXIT_MODEL;
-    }
-
-    emit_phase("model_loaded", process_start_us);
-
-    const llama_vocab * vocab = llama_model_get_vocab(model);
-    const int n_prompt = -llama_tokenize(vocab, args.prompt.data(), args.prompt.size(), nullptr, 0, true, true);
-    if (n_prompt <= 0) {
-        std::fprintf(stderr, "pocketstation-exec: failed to tokenize prompt\n");
-        llama_model_free(model);
-        llama_backend_free();
-        return EXIT_CONTEXT;
-    }
-    if (n_prompt >= args.ctx) {
-        std::fprintf(stderr,
-            "pocketstation-exec: prompt has %d tokens but context is %d; increase --ctx\n",
-            n_prompt, args.ctx);
-        llama_model_free(model);
-        llama_backend_free();
-        return EXIT_CONTEXT;
-    }
-    std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_prompt));
-    if (llama_tokenize(vocab, args.prompt.data(), args.prompt.size(), prompt_tokens.data(),
-                       prompt_tokens.size(), true, true) < 0) {
-        std::fprintf(stderr, "pocketstation-exec: failed to tokenize prompt\n");
-        llama_model_free(model);
-        llama_backend_free();
-        return EXIT_CONTEXT;
-    }
-
-    llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = static_cast<uint32_t>(args.ctx);
-    ctx_params.n_batch = static_cast<uint32_t>(args.ctx);
-    ctx_params.n_ubatch = static_cast<uint32_t>(args.ctx);
-    ctx_params.n_threads = args.threads;
-    ctx_params.n_threads_batch = args.threads;
-    ctx_params.no_perf = false;
-    llama_context * ctx = llama_init_from_model(model, ctx_params);
-    if (ctx == nullptr) {
-        std::fprintf(stderr, "pocketstation-exec: failed to create context\n");
-        llama_model_free(model);
-        llama_backend_free();
-        return EXIT_CONTEXT;
-    }
-
-    llama_sampler_chain_params sampler_params = llama_sampler_chain_default_params();
-    sampler_params.no_perf = false;
-    llama_sampler * sampler = llama_sampler_chain_init(sampler_params);
-    llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
-    emit_phase("context_ready", process_start_us);
-
-    llama_batch_ext * batch = llama_batch_ext_init(ctx);
-    if (batch == nullptr || !batch_set_tokens(batch, prompt_tokens.data(), n_prompt, 0)) {
-        std::fprintf(stderr, "pocketstation-exec: failed to build the prompt batch\n");
-        if (batch != nullptr) {
-            llama_batch_ext_free(batch);
-        }
-        llama_sampler_free(sampler);
-        llama_free(ctx);
-        llama_model_free(model);
-        llama_backend_free();
-        return EXIT_EVAL;
-    }
-    int32_t n_tokens = n_prompt;
-    int32_t n_pos = 0;
-
-    if (llama_model_has_encoder(model)) {
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, batch)) {
-            std::fprintf(stderr, "pocketstation-exec: encoder evaluation failed\n");
-            llama_batch_ext_free(batch);
-            llama_sampler_free(sampler);
-            llama_free(ctx);
-            llama_model_free(model);
-            llama_backend_free();
-            return EXIT_EVAL;
-        }
-        llama_token decoder_start = llama_model_decoder_start_token(model);
-        if (decoder_start == LLAMA_TOKEN_NULL) {
-            decoder_start = llama_vocab_bos(vocab);
-        }
-        if (!batch_set_tokens(batch, &decoder_start, 1, 0)) {
-            std::fprintf(stderr, "pocketstation-exec: failed to build the decoder batch\n");
-            llama_batch_ext_free(batch);
-            llama_sampler_free(sampler);
-            llama_free(ctx);
-            llama_model_free(model);
-            llama_backend_free();
-            return EXIT_EVAL;
-        }
-        n_tokens = 1;
-        emit_phase("prefill_done", process_start_us);
-    }
-
-    const int64_t start_us = ggml_time_us();
-    int64_t ttft_us = -1;
-    bool prefill_done = llama_model_has_encoder(model) != 0;
-    int32_t decoded = 0;
-    const int32_t limit = n_prompt + args.max_tokens;
-
-    while (n_pos + n_tokens < limit) {
-        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
-            std::fprintf(stderr, "pocketstation-exec: decode failed\n");
-            llama_batch_ext_free(batch);
-            llama_sampler_free(sampler);
-            llama_free(ctx);
-            llama_model_free(model);
-            llama_backend_free();
-            return EXIT_EVAL;
-        }
-        if (!prefill_done) {
-            emit_phase("prefill_done", process_start_us);
-            prefill_done = true;
-        }
-        n_pos += n_tokens;
-        const llama_token token = llama_sampler_sample(sampler, ctx, -1);
-        if (ttft_us < 0) {
-            ttft_us = ggml_time_us() - start_us;
-        }
-        if (llama_vocab_is_eog(vocab, token)) {
-            break;
-        }
-        char buffer[256];
-        const int length = llama_token_to_piece(vocab, token, buffer, sizeof(buffer), 0, true);
-        if (length < 0) {
-            std::fprintf(stderr, "pocketstation-exec: failed to convert token\n");
-            llama_batch_ext_free(batch);
-            llama_sampler_free(sampler);
-            llama_free(ctx);
-            llama_model_free(model);
-            llama_backend_free();
-            return EXIT_EVAL;
-        }
-        if (std::fwrite(buffer, 1, static_cast<size_t>(length), stdout) != static_cast<size_t>(length)) {
-            std::fprintf(stderr, "pocketstation-exec: failed to write output token\n");
-            llama_batch_ext_free(batch);
-            llama_sampler_free(sampler);
-            llama_free(ctx);
-            llama_model_free(model);
-            llama_backend_free();
-            return EXIT_EVAL;
-        }
-        std::fflush(stdout);
-        decoded += 1;
-        if (decoded >= args.max_tokens) {
-            break;
-        }
-        if (!batch_set_tokens(batch, &token, 1, n_pos)) {
-            std::fprintf(stderr, "pocketstation-exec: failed to build the decode batch\n");
-            llama_batch_ext_free(batch);
-            llama_sampler_free(sampler);
-            llama_free(ctx);
-            llama_model_free(model);
-            llama_backend_free();
-            return EXIT_EVAL;
-        }
-        n_tokens = 1;
-    }
-    const int64_t total_us = ggml_time_us() - start_us;
-    emit_phase("decode_done", process_start_us);
     std::fputc('\n', stdout);
     std::fflush(stdout);
-
-    const char * session_id = std::getenv("POCKETSTATION_SESSION_ID");
-    if (!valid_session_id(session_id)) {
-        session_id = "unknown";
-    }
     std::fprintf(stderr,
         "POCKETSTATION_METRIC {\"schema\":2,\"session_id\":\"%s\",\"backend\":\"llama.cpp\",\"backend_pin\":\"%s\","
         "\"ttft_us\":%lld,\"total_us\":%lld,\"prompt_tokens\":%d,\"output_tokens\":%d,"
         "\"ctx\":%d,\"max_tokens\":%d,\"model_size_bytes\":%llu,\"model_params\":%llu}\n",
-        session_id, POCKETSTATION_LLAMA_PIN,
-        static_cast<long long>(ttft_us < 0 ? total_us : ttft_us),
-        static_cast<long long>(total_us),
-        n_prompt, decoded, args.ctx, args.max_tokens,
-        static_cast<unsigned long long>(llama_model_size(model)),
-        static_cast<unsigned long long>(llama_model_n_params(model)));
-
-    llama_batch_ext_free(batch);
-    llama_sampler_free(sampler);
-    llama_free(ctx);
-    llama_model_free(model);
-    llama_backend_free();
+        session_id_text(), POCKETSTATION_LLAMA_PIN,
+        static_cast<long long>(result.ttft_us), static_cast<long long>(result.total_us),
+        result.prompt_tokens, result.output_tokens, args.ctx, args.max_tokens,
+        static_cast<unsigned long long>(llama_model_size(engine.model)),
+        static_cast<unsigned long long>(llama_model_n_params(engine.model)));
     return 0;
 }

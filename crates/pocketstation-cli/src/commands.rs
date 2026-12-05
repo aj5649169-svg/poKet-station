@@ -1,5 +1,6 @@
 //! Command implementations and evidence checks.
 
+use std::io::BufRead;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,7 @@ use pocketstation_backend::journal::{
     clean_incomplete_cache, snapshot_cache, SessionJournal, SessionRecord, JOURNAL_SCHEMA,
     STATUS_COMPLETED, STATUS_STARTED,
 };
+use pocketstation_backend::resident::{ResidentConfig, ResidentSession};
 use pocketstation_backend::{
     escape_bytes, hostinfo, new_session_id, probe_rpc, run_inference, sha256_file, BackendError,
     BackendPaths, ExecutorMetric, InferenceRequest, PhaseRecord, RpcCapabilities, RpcProbeError,
@@ -19,18 +21,19 @@ use pocketstation_backend::{
 use pocketstation_backend::{
     validate_fingerprint, SshTarget, SshTunnel, TunnelError, TunnelOptions, WorkerCache,
 };
+use pocketstation_core::metrics::parse_backend_evidence;
 use pocketstation_core::plan::{plan as build_plan, MAX_WORKERS};
 use pocketstation_core::{Endpoint, GgufModel, ModelSummary, NodeBudget, PlanConfig, PlanInput};
 use sha2::{Digest, Sha256};
 
 use crate::report::{
     AdmissionReport, AdmissionWorkerReport, BenchmarkReport, MetricReport, ModelReport,
-    NetworkPhaseReport, OutputReport, PromptReport, RunReport, VerificationReport,
-    WorkerNetworkReport, WorkerReport,
+    NetworkPhaseReport, OutputReport, PromptReport, ResidentLoadReport, ResidentReport,
+    ResidentRequestReport, RunReport, VerificationReport, WorkerNetworkReport, WorkerReport,
 };
 use crate::{
-    BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, PlanArgs, RunArgs,
-    SessionsAction, SessionsArgs, StatusArgs, TunnelArgs, WorkerArgs,
+    BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, PlanArgs, ResidentArgs,
+    RunArgs, SessionsAction, SessionsArgs, StatusArgs, TunnelArgs, WorkerArgs,
 };
 
 pub struct CliOptions {
@@ -1598,6 +1601,568 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         journal.write(record).map_err(map_journal)?;
     }
     Ok(report)
+}
+
+impl From<&ResidentArgs> for RunConfig {
+    fn from(args: &ResidentArgs) -> Self {
+        Self {
+            model: args.model.clone(),
+            prompt: String::new(),
+            ctx: args.ctx,
+            max_tokens: args.max_tokens,
+            threads: args.threads,
+            workers: args.workers.clone(),
+            spawn_workers: args.spawn_workers,
+            base_port: args.base_port,
+            tensor_split: args.tensor_split.clone(),
+            timeout: args.timeout,
+            worker_logs: args.worker_logs.clone(),
+            allow_trusted_lan: args.allow_trusted_lan,
+            allow_unverified_compute: args.allow_unverified_compute,
+            measure_network: args.measure_network,
+            skip_admission: args.skip_admission,
+            cache_dir: args.cache_dir.clone(),
+            cache_max_bytes: args.cache_max_bytes.clone(),
+            session_dir: args.session_dir.clone(),
+        }
+    }
+}
+
+const RESIDENT_MAX_PROMPT_BYTES: usize = 1024 * 1024;
+
+/// Prompts come from repeated `--prompt` flags or stdin lines, in order. A
+/// blank stdin line is not a request; the session never invents a prompt.
+fn collect_resident_prompts(args: &ResidentArgs) -> Result<Vec<String>, CommandError> {
+    if args.max_turns == 0 {
+        return Err(CommandError::usage("--max-turns must be at least 1"));
+    }
+    let mut prompts = args.prompts.clone();
+    if prompts.is_empty() {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let line = line.map_err(|error| {
+                CommandError::usage(format!("failed to read a prompt line from stdin: {error}"))
+            })?;
+            let prompt = line.trim_end_matches('\r').to_owned();
+            if prompt.trim().is_empty() {
+                continue;
+            }
+            prompts.push(prompt);
+            if prompts.len() >= args.max_turns {
+                break;
+            }
+        }
+    }
+    if prompts.is_empty() {
+        return Err(CommandError::usage(
+            "provide at least one --prompt or one non-empty stdin line",
+        ));
+    }
+    prompts.truncate(args.max_turns);
+    for prompt in &prompts {
+        if prompt.len() > RESIDENT_MAX_PROMPT_BYTES {
+            return Err(CommandError::usage(format!(
+                "a resident prompt exceeds the {RESIDENT_MAX_PROMPT_BYTES} byte limit"
+            )));
+        }
+    }
+    Ok(prompts)
+}
+
+/// Serve independent requests from one resident executor.
+///
+/// Setup mirrors `run_once` deliberately: the same probe, admission and worker
+/// lifecycle checks run before any weight transfer, and the same report fields
+/// carry the evidence. The difference is lifecycle, not placement: the model
+/// and context load once and every request clears KV memory instead of
+/// restarting the process.
+pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandError> {
+    let prompts = collect_resident_prompts(&args)?;
+    let config = RunConfig::from(&args);
+    let backend = backend(options)?;
+    let (summary, model_report) = load_model(&config.model)?;
+    let (endpoints, spawned) = resolve_workers(&config)?;
+    let split = parse_tensor_split(config.tensor_split.as_deref(), endpoints.len())?;
+    let session_id = new_session_id();
+
+    let log_dir = config.worker_logs.clone().unwrap_or_else(temp_log_dir);
+    let cache_root = config
+        .cache_dir
+        .as_deref()
+        .map(prepare_cache_root)
+        .transpose()?;
+    if config.cache_max_bytes.is_some() && cache_root.is_none() {
+        return Err(CommandError::usage(
+            "--cache-max-bytes requires --cache-dir",
+        ));
+    }
+    let cache_max_bytes = config
+        .cache_max_bytes
+        .as_deref()
+        .map(parse_size)
+        .transpose()?;
+    let worker_cache = cache_root.as_ref().map(|root| WorkerCache {
+        root: root.clone(),
+        max_bytes: cache_max_bytes,
+    });
+    let mut workers = if spawned {
+        Some(
+            WorkerSet::spawn(
+                &endpoints,
+                &backend,
+                config.threads,
+                &log_dir,
+                &session_id,
+                worker_cache.as_ref(),
+            )
+            .map_err(map_backend)?,
+        )
+    } else {
+        None
+    };
+    let probe_timeout = Duration::from_secs(2).min(Duration::from_secs(config.timeout.max(1)));
+    let capabilities: Vec<RpcCapabilities> = endpoints
+        .iter()
+        .map(|endpoint| {
+            probe_rpc(endpoint, probe_timeout).map_err(|error| {
+                CommandError::evidence(format!(
+                    "worker {} failed the read-only capability probe: {error}",
+                    endpoint
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let admission_plan = build_admission(&summary, config.ctx, &split, &capabilities)?;
+    if !config.skip_admission {
+        if let (true, Some(available)) = (
+            admission_plan.controller_memory_probed,
+            admission_plan.controller_available,
+        ) {
+            if available < admission_plan.controller_required {
+                if let Some(mut workers) = workers.take() {
+                    workers.terminate_all();
+                }
+                return Err(CommandError::evidence(format!(
+                    "admission rejected before model loading: controller has {available} B available but needs {} B for input tensors and reserve",
+                    admission_plan.controller_required
+                )));
+            }
+        }
+        if let Some(worker) = admission_plan
+            .workers
+            .iter()
+            .find(|worker| worker.required_bytes > worker.free_bytes)
+        {
+            if let Some(mut workers) = workers.take() {
+                workers.terminate_all();
+            }
+            return Err(CommandError::evidence(format!(
+                "admission rejected before model loading: worker {} would need at least {} B but its probe reported {} B free; free memory, lower --ctx, adjust --tensor-split, or pass --skip-admission to accept the risk",
+                worker.endpoint, worker.required_bytes, worker.free_bytes
+            )));
+        }
+    }
+    let admission = admission_plan.into_report(config.skip_admission);
+    let proxy_set = if config.measure_network {
+        Some(RpcProxySet::start(&endpoints).map_err(map_backend)?)
+    } else {
+        None
+    };
+    let rpc_endpoints = proxy_set
+        .as_ref()
+        .map(RpcProxySet::endpoints)
+        .unwrap_or_else(|| endpoints.clone());
+    let before_process = proxy_set
+        .as_ref()
+        .map(RpcProxySet::snapshots)
+        .unwrap_or_default();
+    let cpu_before = workers.as_ref().map(WorkerSet::cpu_ticks);
+    let worker_identities = workers
+        .as_ref()
+        .map(|set| {
+            set.workers()
+                .iter()
+                .map(|worker| worker.identity())
+                .collect()
+        })
+        .unwrap_or_default();
+    let cache_roots: Vec<PathBuf> = workers
+        .as_ref()
+        .map(|set| {
+            set.workers()
+                .iter()
+                .filter_map(|worker| worker.cache_root.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let journal = config
+        .session_dir
+        .as_deref()
+        .map(SessionJournal::open)
+        .transpose()
+        .map_err(map_journal)?;
+    let mut session_record = match &journal {
+        Some(_) => Some(SessionRecord {
+            schema: JOURNAL_SCHEMA,
+            session_id: session_id.clone(),
+            started_unix_seconds: unix_seconds(),
+            finished_unix_seconds: None,
+            status: STATUS_STARTED.to_owned(),
+            mode: "resident".to_owned(),
+            model_sha256: model_report.sha256.clone(),
+            model_bytes: model_report.bytes,
+            ctx: config.ctx,
+            endpoints: endpoints.iter().map(|value| value.to_string()).collect(),
+            cache_before: snapshot_cache(&cache_roots).map_err(map_journal)?,
+            cache_after: Vec::new(),
+            output_sha256: None,
+            notes: vec![
+                "Resident sessions load the model and context once and clear KV memory per request.".to_owned(),
+                "A record left in 'started' means the resident session never reported success.".to_owned(),
+            ],
+        }),
+        None => None,
+    };
+    if let (Some(journal), Some(record)) = (&journal, &session_record) {
+        journal.write(record).map_err(map_journal)?;
+    }
+
+    let request_timeout = Duration::from_secs(config.timeout.max(1));
+    let resident_config = ResidentConfig {
+        session_id: session_id.clone(),
+        model: config.model.clone(),
+        ctx: config.ctx,
+        threads: config.threads,
+        endpoints: rpc_endpoints.clone(),
+        tensor_split: split.clone(),
+        baseline: false,
+        max_requests: u32::try_from(prompts.len()).unwrap_or(u32::MAX),
+        request_timeout,
+        startup_timeout: request_timeout,
+        cancel: Some(options.cancelled.clone()),
+        workers: worker_identities,
+    };
+    let mut session = match ResidentSession::start(&backend, resident_config) {
+        Ok(session) => session,
+        Err(error) => {
+            if let Some(mut workers) = workers.take() {
+                workers.terminate_all();
+            }
+            return Err(map_backend(error));
+        }
+    };
+    let ready = session.ready().clone();
+    if ready.model_bytes == 0 || ready.params == 0 {
+        let _ = session.shutdown();
+        if let Some(mut workers) = workers.take() {
+            workers.terminate_all();
+        }
+        return Err(CommandError::evidence(
+            "resident executor reported no model identity in READY",
+        ));
+    }
+    let after_ready = proxy_set
+        .as_ref()
+        .map(RpcProxySet::snapshots)
+        .unwrap_or_default();
+    let load_tx: Vec<u64> = before_process
+        .iter()
+        .zip(after_ready.iter())
+        .map(|(before, after)| before.delta(*after).tx_bytes)
+        .collect();
+    let load_rx: Vec<u64> = before_process
+        .iter()
+        .zip(after_ready.iter())
+        .map(|(before, after)| before.delta(*after).rx_bytes)
+        .collect();
+
+    let mut requests = Vec::with_capacity(prompts.len());
+    let mut outputs = Vec::new();
+    let mut before_request = after_ready;
+    for (index, prompt) in prompts.iter().enumerate() {
+        let reply = match session.generate(prompt, config.max_tokens) {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some(mut workers) = workers.take() {
+                    workers.terminate_all();
+                }
+                return Err(map_backend(error));
+            }
+        };
+        let after_request = proxy_set
+            .as_ref()
+            .map(RpcProxySet::snapshots)
+            .unwrap_or_default();
+        let delta_tx: Vec<u64> = before_request
+            .iter()
+            .zip(after_request.iter())
+            .map(|(before, after)| before.delta(*after).tx_bytes)
+            .collect();
+        let delta_rx: Vec<u64> = before_request
+            .iter()
+            .zip(after_request.iter())
+            .map(|(before, after)| before.delta(*after).rx_bytes)
+            .collect();
+        before_request = after_request;
+        let decode_seconds =
+            reply.total_us.saturating_sub(reply.ttft_us).max(1) as f64 / 1_000_000.0;
+        outputs.extend_from_slice(&reply.text);
+        requests.push(ResidentRequestReport {
+            index,
+            request_id: reply.request_id.clone(),
+            prompt_bytes: prompt.len(),
+            prompt_sha256: hash_bytes(prompt.as_bytes()),
+            output_bytes: reply.text.len(),
+            output_sha256: hash_bytes(&reply.text),
+            output_escaped: escape_bytes(&reply.text),
+            prompt_tokens: reply.prompt_tokens,
+            output_tokens: reply.output_tokens,
+            ttft_ms: reply.ttft_us as f64 / 1000.0,
+            total_ms: reply.total_us as f64 / 1000.0,
+            decode_tokens_per_second: f64::from(reply.output_tokens) / decode_seconds,
+            worker_tx_bytes: delta_tx,
+            worker_rx_bytes: delta_rx,
+        });
+    }
+
+    let stderr = match session.shutdown() {
+        Ok(stderr) => stderr,
+        Err(error) => {
+            if let Some(mut workers) = workers.take() {
+                workers.terminate_all();
+            }
+            return Err(map_backend(error));
+        }
+    };
+    let evidence = parse_backend_evidence(&stderr);
+
+    if spawned {
+        if let Some(set) = workers.as_mut() {
+            if !set.all_running() {
+                set.terminate_all();
+                return Err(CommandError::runtime(
+                    "a spawned worker exited during the resident session; refusing to report a partial result",
+                ));
+            }
+        }
+    }
+    let logs = workers.as_ref().map(WorkerSet::logs);
+    let cpu_after = workers.as_ref().map(WorkerSet::cpu_ticks);
+    let worker_rss = workers.as_ref().map(|set| {
+        set.workers()
+            .iter()
+            .map(|worker| hostinfo::process_rss_bytes(worker.pid))
+            .collect::<Vec<_>>()
+    });
+
+    let mut worker_reports = Vec::with_capacity(endpoints.len());
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let needle = rpc_endpoints[index].to_string();
+        let allocated_bytes = evidence
+            .model_buffers
+            .iter()
+            .filter(|(device, _)| device.starts_with("RPC") && device.contains(&needle))
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        let graph_compute_messages = logs.as_ref().map(|logs| {
+            logs.get(index)
+                .map(|log| log.matches("GRAPH_COMPUTE").count())
+                .unwrap_or(0)
+        });
+        let cpu_time_ms = match (
+            cpu_before
+                .as_ref()
+                .and_then(|before| before.get(index).copied().flatten()),
+            cpu_after
+                .as_ref()
+                .and_then(|after| after.get(index).copied().flatten()),
+        ) {
+            (Some(before), Some(after)) => {
+                Some(hostinfo::ticks_to_millis(after.saturating_sub(before)))
+            }
+            _ => None,
+        };
+        worker_reports.push(WorkerReport {
+            endpoint: endpoint.to_string(),
+            planned_bytes: admission.workers.get(index).map(|plan| plan.required_bytes),
+            capability: capabilities.get(index).cloned(),
+            rpc_endpoint: if config.measure_network {
+                Some(needle.clone())
+            } else {
+                None
+            },
+            network: None,
+            allocated_bytes,
+            graph_compute_messages,
+            cpu_time_ms,
+            rss_bytes: worker_rss
+                .as_ref()
+                .and_then(|values| values.get(index).copied().flatten()),
+            log_path: if spawned {
+                workers.as_ref().map(|workers| {
+                    workers.workers()[index]
+                        .log_path
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            } else {
+                None
+            },
+            cache_root: workers.as_ref().and_then(|workers| {
+                workers.workers()[index]
+                    .cache_root
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+            }),
+        });
+    }
+    if let Some(mut workers) = workers.take() {
+        workers.terminate_all();
+    }
+
+    if admission.enforced {
+        if let Some((report, plan)) = worker_reports
+            .iter()
+            .zip(admission.workers.iter())
+            .find(|(report, plan)| report.allocated_bytes > plan.free_bytes)
+        {
+            return Err(CommandError::evidence(format!(
+                "effective allocation of {} B on {} exceeds the {} B its probe reported free; refusing to report a possibly unsafe placement",
+                report.allocated_bytes, report.endpoint, plan.free_bytes
+            )));
+        }
+    }
+    let participating = worker_reports
+        .iter()
+        .filter(|worker| worker.allocated_bytes > 0)
+        .count();
+    if participating < 2 {
+        return Err(CommandError::evidence(format!(
+            "only {participating} worker(s) reported nonzero model allocation; refusing to report distributed success"
+        )));
+    }
+    let compute_verified = if spawned {
+        let silent: Vec<&str> = worker_reports
+            .iter()
+            .filter(|worker| worker.graph_compute_messages.unwrap_or(0) == 0)
+            .map(|worker| worker.endpoint.as_str())
+            .collect();
+        if !silent.is_empty() {
+            return Err(CommandError::evidence(format!(
+                "worker(s) never received GRAPH_COMPUTE: {}; the resident session was not distributed across all requested workers",
+                silent.join(", ")
+            )));
+        }
+        true
+    } else {
+        false
+    };
+
+    let report = ResidentReport {
+        schema: 1,
+        session_id: session_id.clone(),
+        mode: if spawned {
+            "multiprocess_host".to_owned()
+        } else {
+            "manual_workers".to_owned()
+        },
+        model: model_report,
+        ctx: config.ctx,
+        threads: config.threads,
+        max_tokens: config.max_tokens,
+        network_measurement: config.measure_network,
+        requested_tensor_split: split,
+        admission,
+        resident: ResidentLoadReport {
+            protocol: 1,
+            model_bytes: ready.model_bytes,
+            params: ready.params,
+            model_load_ms: ready.load_ms,
+            worker_tx_bytes: load_tx,
+            worker_rx_bytes: load_rx,
+        },
+        workers: worker_reports,
+        requests,
+        verification: VerificationReport {
+            status: if compute_verified {
+                "allocation_and_compute_verified".to_owned()
+            } else {
+                "allocation_verified_compute_not_observed".to_owned()
+            },
+            distributed_allocation_verified: true,
+            distributed_compute_verified: compute_verified,
+            notes: vec![
+                "The model and llama.cpp context were created once for the whole session; requests do not reload weights.".to_owned(),
+                "Each request clears KV memory before its prompt, so requests are independent rather than a shared conversation.".to_owned(),
+                "Allocations are reported by the pinned llama.cpp loader for this one resident process.".to_owned(),
+                if config.measure_network {
+                    "Network bytes are exact payload counts from the loopback relay; the load window ends at the READY frame.".to_owned()
+                } else {
+                    "Network traffic was not measured; pass --measure-network to count RPC payload bytes.".to_owned()
+                },
+            ],
+        },
+    };
+    if let (Some(journal), Some(record)) = (&journal, &mut session_record) {
+        record.status = STATUS_COMPLETED.to_owned();
+        record.finished_unix_seconds = Some(unix_seconds());
+        record.cache_after = snapshot_cache(&cache_roots).map_err(map_journal)?;
+        record.output_sha256 = Some(hash_bytes(&outputs));
+        record.notes.push(format!(
+            "Served {} independent request(s) from one resident executor.",
+            report.requests.len()
+        ));
+        journal.write(record).map_err(map_journal)?;
+    }
+
+    if options.json {
+        let encoded = serde_json::to_string_pretty(&report).map_err(|error| {
+            CommandError::runtime(format!("failed to encode resident report: {error}"))
+        })?;
+        println!("{encoded}");
+        return Ok(());
+    }
+    println!(
+        "session {}  mode {}  model {}",
+        report.session_id,
+        report.mode,
+        short_hash(&report.model.sha256)
+    );
+    println!(
+        "resident: model loaded once in {:.1} ms ({} B, {} params)",
+        report.resident.model_load_ms, report.resident.model_bytes, report.resident.params
+    );
+    for request in &report.requests {
+        println!(
+            "#{index} {id} prompt={prompt}B output={output}B tokens={tokens} ttft={ttft:.1} ms total={total:.1} ms decode={tps:.1} tok/s sha={sha}",
+            index = request.index,
+            id = short_hash(&request.request_id),
+            prompt = request.prompt_bytes,
+            output = request.output_bytes,
+            tokens = request.output_tokens,
+            ttft = request.ttft_ms,
+            total = request.total_ms,
+            tps = request.decode_tokens_per_second,
+            sha = short_hash(&request.output_sha256),
+        );
+    }
+    for worker in &report.workers {
+        println!(
+            "worker {}  allocated={} B  graph_compute={}  cpu={} ms",
+            worker.endpoint,
+            worker.allocated_bytes,
+            worker
+                .graph_compute_messages
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "n/a".to_owned()),
+            worker
+                .cpu_time_ms
+                .map(|value| format!("{value:.1}"))
+                .unwrap_or_else(|| "n/a".to_owned()),
+        );
+    }
+    println!("verification: {}", report.verification.status);
+    Ok(())
 }
 
 pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandError> {
