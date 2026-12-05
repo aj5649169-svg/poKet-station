@@ -233,6 +233,13 @@ struct RunArgs {
     /// Relative layer split, e.g. 2,1. Defaults to equal weights.
     #[arg(long)]
     tensor_split: Option<String>,
+    /// Derive the tensor split from each worker's probed free capacity.
+    #[arg(long)]
+    auto_plan: bool,
+    /// Testing seam: override every worker's probed free bytes with SIZE.
+    #[arg(long, value_name = "SIZE")]
+    assume_free_bytes: Option<String>,
+
     #[arg(long, default_value_t = 180)]
     timeout: u64,
     /// Directory for spawned worker logs (defaults to a temporary directory).
@@ -291,6 +298,13 @@ struct ResidentArgs {
     /// Relative layer split, e.g. 2,1. Defaults to equal weights.
     #[arg(long)]
     tensor_split: Option<String>,
+    /// Derive the tensor split from each worker's probed free capacity.
+    #[arg(long)]
+    auto_plan: bool,
+    /// Testing seam: override every worker's probed free bytes with SIZE.
+    #[arg(long, value_name = "SIZE")]
+    assume_free_bytes: Option<String>,
+
     /// Deadline for one request round trip.
     #[arg(long, default_value_t = 180)]
     timeout: u64,

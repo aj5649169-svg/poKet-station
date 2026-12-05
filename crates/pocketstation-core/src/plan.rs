@@ -146,6 +146,53 @@ pub struct Plan {
     pub notes: Vec<&'static str>,
 }
 
+/// Derive relative tensor-split weights from usable per-worker capacity.
+///
+/// Weights are proportional to each worker's capacity after `reserve_bytes`
+/// and normalised so equal capacities produce `1.0` for every worker, which is
+/// the same scale the operator-facing `--tensor-split` uses. This turns probed
+/// free memory into a requested placement; admission and the loader's own
+/// allocation evidence still decide whether that placement is safe.
+pub fn auto_split(available_bytes: &[u64], reserve_bytes: u64) -> Result<Vec<f32>, PlanError> {
+    if available_bytes.len() < 2 {
+        return Err(PlanError::EmptyNodes);
+    }
+    if available_bytes.len() > MAX_WORKERS {
+        return Err(PlanError::TooManyNodes(available_bytes.len(), MAX_WORKERS));
+    }
+    let mut usable = Vec::with_capacity(available_bytes.len());
+    let mut total: u128 = 0;
+    for (index, bytes) in available_bytes.iter().enumerate() {
+        let value = u128::from(bytes.saturating_sub(reserve_bytes));
+        if value == 0 {
+            return Err(PlanError::ZeroEligibleMemory(format!(
+                "index {index} ({bytes} B reported; the reserve is {reserve_bytes} B)"
+            )));
+        }
+        total = total
+            .checked_add(value)
+            .ok_or(PlanError::AggregateInsufficient {
+                required: u64::MAX,
+                available: u64::MAX,
+                shortfall: 0,
+            })?;
+        usable.push(value);
+    }
+    let workers = available_bytes.len() as f64;
+    let mut weights = Vec::with_capacity(usable.len());
+    for value in usable {
+        let weight = (value as f64 / total as f64) * workers;
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err(PlanError::ZeroEligibleMemory(
+                "auto placement produced a non-positive weight".to_owned(),
+            ));
+        }
+        // Keep every weight representable by the backend's float split.
+        weights.push(weight as f32);
+    }
+    Ok(weights)
+}
+
 /// Build a contiguous-layer request proportional to each worker's usable memory.
 pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
     if input.nodes.is_empty() {
@@ -429,6 +476,51 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
             "FP16 KV cache is assumed; quantized or sliding-window KV caches are not modelled.",
         ],
     })
+}
+
+
+#[cfg(test)]
+mod auto_split_tests {
+    use super::*;
+
+    const RESERVE: u64 = 128 * 1024 * 1024;
+
+    #[test]
+    fn equal_capacities_give_equal_weights() {
+        let weights = auto_split(&[4 << 30, 4 << 30], RESERVE).expect("split");
+        assert_eq!(weights.len(), 2);
+        for weight in &weights {
+            assert!((weight - 1.0).abs() < 1e-4, "unexpected weight {weight}");
+        }
+    }
+
+    #[test]
+    fn weights_are_proportional_to_usable_capacity() {
+        let weights = auto_split(&[6 << 30, 2 << 30], RESERVE).expect("split");
+        assert!(weights[0] > weights[1]);
+        let total: f32 = weights.iter().sum();
+        assert!((total - 2.0).abs() < 1e-4, "weights not normalised: {total}");
+        let ratio = weights[0] / weights[1];
+        let expected = (6u64 << 30).saturating_sub(RESERVE) as f32
+            / (2u64 << 30).saturating_sub(RESERVE) as f32;
+        assert!(
+            (ratio - expected).abs() < 0.01,
+            "unexpected ratio {ratio}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn capacity_at_or_below_the_reserve_is_refused() {
+        assert!(auto_split(&[RESERVE, 4 << 30], RESERVE).is_err());
+        assert!(auto_split(&[0, 4 << 30], RESERVE).is_err());
+    }
+
+    #[test]
+    fn worker_count_bounds_are_enforced() {
+        assert!(auto_split(&[4 << 30], RESERVE).is_err());
+        let too_many = vec![4u64 << 30; MAX_WORKERS + 1];
+        assert!(auto_split(&too_many, RESERVE).is_err());
+    }
 }
 
 #[cfg(test)]

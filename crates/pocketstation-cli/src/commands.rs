@@ -23,7 +23,7 @@ use pocketstation_backend::{
     validate_fingerprint, SshTarget, SshTunnel, TunnelError, TunnelOptions, WorkerCache,
 };
 use pocketstation_core::metrics::parse_backend_evidence;
-use pocketstation_core::plan::{plan as build_plan, MAX_WORKERS};
+use pocketstation_core::plan::{auto_split, plan as build_plan, MAX_WORKERS};
 use pocketstation_core::{Endpoint, GgufModel, ModelSummary, NodeBudget, PlanConfig, PlanInput};
 use sha2::{Digest, Sha256};
 
@@ -846,6 +846,8 @@ struct RunConfig {
     cache_dir: Option<PathBuf>,
     cache_max_bytes: Option<String>,
     session_dir: Option<PathBuf>,
+    auto_plan: bool,
+    assume_free_bytes: Option<String>,
 }
 
 impl From<&RunArgs> for RunConfig {
@@ -869,6 +871,8 @@ impl From<&RunArgs> for RunConfig {
             cache_dir: args.cache_dir.clone(),
             cache_max_bytes: args.cache_max_bytes.clone(),
             session_dir: args.session_dir.clone(),
+            auto_plan: args.auto_plan,
+            assume_free_bytes: args.assume_free_bytes.clone(),
         }
     }
 }
@@ -894,6 +898,8 @@ impl From<&BenchmarkArgs> for RunConfig {
             cache_dir: args.cache_dir.clone(),
             cache_max_bytes: args.cache_max_bytes.clone(),
             session_dir: args.session_dir.clone(),
+            auto_plan: false,
+            assume_free_bytes: None,
         }
     }
 }
@@ -1219,11 +1225,63 @@ fn build_admission(
     })
 }
 
+
+/// Per-worker free bytes as the probe reported them, summed over devices.
+fn worker_capacities(capabilities: &[RpcCapabilities]) -> Vec<u64> {
+    capabilities
+        .iter()
+        .map(|capability| {
+            capability
+                .devices
+                .iter()
+                .fold(0u64, |total, device| total.saturating_add(device.free_bytes))
+        })
+        .collect()
+}
+
+/// Testing seam: replace probed capacity with a fixed budget so rejection
+/// paths can be exercised deterministically on a host with plenty of RAM.
+fn apply_free_cap(capabilities: &mut [RpcCapabilities], cap: Option<u64>) {
+    let Some(cap) = cap else {
+        return;
+    };
+    for capability in capabilities {
+        for (index, device) in capability.devices.iter_mut().enumerate() {
+            device.free_bytes = if index == 0 { cap } else { 0 };
+        }
+    }
+}
+
+/// Resolve the executed split after probing: operator-provided or derived from
+/// the probed capacities that admission will also use.
+fn resolve_split(
+    config: &RunConfig,
+    explicit: Vec<f32>,
+    capabilities: &mut [RpcCapabilities],
+) -> Result<Vec<f32>, CommandError> {
+    let cap = config
+        .assume_free_bytes
+        .as_deref()
+        .map(parse_size)
+        .transpose()?;
+    apply_free_cap(capabilities, cap);
+    if !config.auto_plan {
+        return Ok(explicit);
+    }
+    if config.tensor_split.is_some() {
+        return Err(CommandError::usage(
+            "--auto-plan derives the split from probed capacity; do not also pass --tensor-split",
+        ));
+    }
+    auto_split(&worker_capacities(capabilities), ADMISSION_WORKER_RESERVE_BYTES)
+        .map_err(|error| CommandError::usage(format!("auto placement failed: {error}")))
+}
+
 fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, CommandError> {
     let backend = backend(options)?;
     let (summary, model_report) = load_model(&config.model)?;
     let (endpoints, spawned) = resolve_workers(config)?;
-    let split = parse_tensor_split(config.tensor_split.as_deref(), endpoints.len())?;
+    let explicit_split = parse_tensor_split(config.tensor_split.as_deref(), endpoints.len())?;
     let session_id = new_session_id();
 
     let log_dir = config.worker_logs.clone().unwrap_or_else(temp_log_dir);
@@ -1265,7 +1323,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
     // probe does not prove compute; it rejects an incompatible worker before a
     // potentially large weight transfer begins.
     let probe_timeout = Duration::from_secs(2).min(Duration::from_secs(config.timeout.max(1)));
-    let capabilities: Vec<RpcCapabilities> = endpoints
+    let mut capabilities: Vec<RpcCapabilities> = endpoints
         .iter()
         .map(|endpoint| {
             probe_rpc(endpoint, probe_timeout).map_err(|error| {
@@ -1276,6 +1334,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
             })
         })
         .collect::<Result<_, _>>()?;
+    let split = resolve_split(config, explicit_split, &mut capabilities)?;
     // Admission runs before any weight transfer: the backend will allocate
     // these shards, so a worker that cannot hold its share must fail now.
     let admission_plan = build_admission(&summary, config.ctx, &split, &capabilities)?;
@@ -1625,6 +1684,8 @@ impl From<&ResidentArgs> for RunConfig {
             cache_dir: args.cache_dir.clone(),
             cache_max_bytes: args.cache_max_bytes.clone(),
             session_dir: args.session_dir.clone(),
+            auto_plan: args.auto_plan,
+            assume_free_bytes: args.assume_free_bytes.clone(),
         }
     }
 }
@@ -1683,7 +1744,7 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
     let backend = backend(options)?;
     let (summary, model_report) = load_model(&config.model)?;
     let (endpoints, spawned) = resolve_workers(&config)?;
-    let split = parse_tensor_split(config.tensor_split.as_deref(), endpoints.len())?;
+    let explicit_split = parse_tensor_split(config.tensor_split.as_deref(), endpoints.len())?;
     let session_id = new_session_id();
 
     let log_dir = config.worker_logs.clone().unwrap_or_else(temp_log_dir);
@@ -1722,7 +1783,7 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
         None
     };
     let probe_timeout = Duration::from_secs(2).min(Duration::from_secs(config.timeout.max(1)));
-    let capabilities: Vec<RpcCapabilities> = endpoints
+    let mut capabilities: Vec<RpcCapabilities> = endpoints
         .iter()
         .map(|endpoint| {
             probe_rpc(endpoint, probe_timeout).map_err(|error| {
@@ -1733,6 +1794,7 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
             })
         })
         .collect::<Result<_, _>>()?;
+    let split = resolve_split(&config, explicit_split, &mut capabilities)?;
     let admission_plan = build_admission(&summary, config.ctx, &split, &capabilities)?;
     if !config.skip_admission {
         if let (true, Some(available)) = (
@@ -2621,6 +2683,8 @@ mod tests {
             cache_dir: None,
             cache_max_bytes: None,
             session_dir: None,
+            auto_plan: false,
+            assume_free_bytes: None,
         }
     }
 
