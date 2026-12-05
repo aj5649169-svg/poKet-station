@@ -154,11 +154,16 @@ instead of producing a report. Host workers share physical RAM; this is labelled
 pocketstation worker     --bind 127.0.0.1 --port 50052 [--threads N] [--allow-trusted-lan]
                          [--cache-dir DIR [--cache-max-bytes SIZE]]
 pocketstation status     --worker HOST:PORT [--worker ...] [--timeout-ms N]
+pocketstation tunnel     --ssh USER@HOST[:PORT] --ssh-host-key SHA256:... \
+                         --known-hosts FILE [--identity FILE] [--remote-port N] [--probe-only]
 pocketstation plan       --model FILE --ctx N --worker HOST:PORT=SIZE [--json]
 pocketstation baseline   --model FILE --prompt TEXT [--ctx N] [--max-tokens N]
 pocketstation run        --model FILE --prompt TEXT (--worker HOST:PORT ... | --spawn-workers N)
+                         [--cache-dir DIR [--cache-max-bytes SIZE]] [--session-dir DIR]
+                         [--skip-admission] [--measure-network]
 pocketstation benchmark  --model FILE --prompt TEXT --spawn-workers N [--runs N]
 pocketstation cache      status|clear|prune --dir DIR [--max-bytes SIZE] [--json]
+pocketstation sessions   list|inspect|clean-cache --dir DIR [ID]
 ```
 
 `status` performs the pinned RPC HELLO handshake and read-only `DEVICE_COUNT` /
@@ -180,9 +185,52 @@ passed to spawned workers, and echoed by the native executor; a metric from a
 different session is rejected. This is an evidence-correlation identity, not an
 authentication credential.
 
+### Admission and effective placement
+
+Before a run transfers any weights, `run` bounds each worker's shard from the
+tensor split that will actually be executed: the ceiling share of per-block
+weights, proportional KV cache, per-worker scratch and a 128 MiB runtime
+reserve. It compares that bound with the free memory the worker reported through
+the read-only RPC probe, and also checks that the controller can hold the input
+tensors plus its reserve. A shortfall aborts the run with an actionable error;
+`--skip-admission` records the numbers and proceeds anyway (development only).
+`plan` remains a requested placement. The report distinguishes
+`planned_bytes` (the admission bound) from `allocated_bytes` (what the pinned
+loader actually allocated), and refuses to report a run whose effective
+allocation exceeds the free memory its probe reported.
+
+### Pinned SSH transport
+
+`pocketstation tunnel` runs the OpenSSH client with `StrictHostKeyChecking=yes`,
+`-F /dev/null`, a caller-supplied `known_hosts` file and
+`GlobalKnownHostsFile=/dev/null`, and refuses a target unless its host-key
+fingerprint equals the required `--ssh-host-key`. There is no trust on first
+use. Forwarding is `127.0.0.1:<local>` to the worker's `127.0.0.1:<remote>`, so
+the raw RPC port never leaves the phone's loopback interface. The command probes
+the RPC protocol through each tunnel, prints its evidence, and holds the
+tunnels until Ctrl+C (`--probe-only` verifies and closes). SSH authenticates and
+encrypts the transport only; the RPC data plane remains unauthenticated. See
+[`docs/security.md`](docs/security.md) for the pinned-key setup.
+
+### Session journal and restart-safe cache cleanup
+
+`run/benchmark --session-dir DIR` writes a `0600` JSON record per run into a
+`0700` directory: model SHA-256/size, endpoints, output hash, status and the
+cache-file snapshots taken before and after inference. Prompt and response text
+are never stored. A record left in `started` means the run never reported
+success. `sessions list --dir DIR` shows records, `sessions inspect --dir DIR ID`
+prints one, and `sessions clean-cache --dir DIR ID` removes cache files that
+appeared or changed during an interrupted session before that cache is reused;
+pre-existing unchanged files are kept and a completed session is refused. This
+compensates conservatively for upstream's non-atomic cache writes, which the
+project cannot fix without modifying the pinned backend.
+
 ### Worker tensor cache
 
 `worker --cache-dir DIR` opts into the pinned RPC server's local tensor cache.
+`run --spawn-workers N --cache-dir DIR` does the same for controller-spawned
+workers, giving each worker its own `DIR/worker-<i>` subdirectory so concurrent
+workers never write the same cache file. Each directory is created `0700`.
 The path is a **root**, not the final directory: the server stores eligible
 weights in `DIR/rpc`, selected upstream by a 10 MiB size threshold and a 64-bit
 FNV tensor hash. A new root is created with mode `0700`; an existing root that

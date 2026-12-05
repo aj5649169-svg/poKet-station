@@ -20,6 +20,10 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 - Phase III code checkpoint: `6edfc2345012888ed8ca152d81b60d4439b6b1dc`.
 - Phase III cache checkpoint: `4e0f9c3` (cache argv/env fix, private root,
   bounded inspector/pruner, cold/warm evidence).
+- Phase III transport/admission/session code checkpoint: `1437ba6` (pinned SSH
+  tunnel, preflight admission with planned vs effective allocation, private
+  per-worker spawned cache roots, session journal and interrupted-run cache
+  cleanup).
 - Phase III cache CI: run
   [#14](https://github.com/aj5649169-svg/poKet-station/actions/runs/47522352108),
   all three jobs passed on `4e0f9c3`.
@@ -43,7 +47,7 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 | Gate | Status | Evidence |
 |---|---|---|
 | P0 real host distributed inference | PASS | F16 and F32: 2/3/4 workers with nonzero allocations and >=2 `GRAPH_COMPUTE` each; output equals baseline; see `docs/verification.md` |
-| P1 CLI/planner/failure handling | PASS | 60 tests: 25 core (2/3/4-node planning, exact block/input/output accounting, shortages, overflow, context, duplicate/unaligned GGUF), 9 CLI and 26 backend (network relay, phase sync, cancellation, timeout, worker loss, PID reuse, bounded pipes, cache cleanup) |
+| P1 CLI/planner/failure handling | PASS | 77 tests: 25 core (2/3/4-node planning, exact block/input/output accounting, shortages, overflow, context, duplicate/unaligned GGUF), 11 CLI and 41 backend (network relay, phase sync, cancellation, timeout, worker loss, PID reuse, bounded pipes, cache cleanup, SSH argv/pin/known_hosts rules, journal atomicity and cleanup, admission ceiling arithmetic) |
 | P2 ARM64 artifact + Termux guide | PASS (build/inspection) | NDK r27c, API 28, AArch64 PIE, Bionic-only NEEDED;   rebuilt after Phase III network/session native changes, package SHA-256 `8f60934...` |
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
 | P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
@@ -52,6 +56,9 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 | Phase III-A cache correction | HOST-VERIFIED, CI-VERIFIED | `-c` Boolean + `LLAMA_CACHE`; private `0700` root; cold/warm 36,864,000-byte hit avoided 36.9 MB; bounded inspector/pruner; 60 tests and full integration pass; run #14 green |
 | Phase III-B tensor-aware planning | HOST-VERIFIED, CI-VERIFIED | Exact block/input/output accounting and controller-input rejection; 51 unit tests; run #9 green |
 | Phase III-C capability/session identity | CI-VERIFIED | Read-only HELLO + device-memory probe, protocol rejection, bounded responses, real status and session correlation in integration; run #11 green on `cf8d86a` |
+| Phase III-B pinned SSH transport | IMPLEMENTED, HOST-VERIFIED (enforcement paths) | OpenSSH with `-F /dev/null`, `StrictHostKeyChecking=yes`, pinned `known_hosts`, batch mode, loopback-only `-L`; wrong pin, missing pin and port-qualified lookup refused; closed port fails bounded. Successful tunnel NOT RUN (no sshd) |
+| Phase III-C execution admission/effective placement | HOST-VERIFIED | Shard bound uses the executed split; 2 workers: required 179,944,192 B / 216,809,344 B vs 4,294,967,296 B free, allocated 15,938,355 B / 44,837,110 B; allocation above probed free memory is refused |
+| Phase III-D persistent sessions and cache reuse | HOST-VERIFIED | Per-worker `0700` cache roots; cold 44,966,915 B vs warm 8,102,601 B worker tx (36,864,000 B file, identical output); `0700` journal with `0600` records; interrupted-run cleanup removed only post-snapshot files and completed sessions are refused |
 | Phase III-F real-model integration | HOST-VERIFIED | Public TinyStories 15M Q4_0 GGUF, output identical on 1/2/3/4 workers, 2/3/4 measured traffic, 3x benchmark and real mid-decode disconnect failure; CI optional/download script |
 
 ## Phase I completion fix
@@ -276,8 +283,16 @@ Exact revisions and license findings are in `docs/research.md`:
 - The opt-in upstream tensor cache is non-atomic and not content-authenticated.
   It is bounded only by an explicit preflight prune, not during inference.
 - RPC is unauthenticated and unencrypted. The fixed pin removes known
-  memory-corruption bugs, not the trust requirement. SSH tunneling is documented
-  but not exercised on phone hardware.
+  memory-corruption bugs, not the trust requirement. `pocketstation tunnel`
+  enforces a pinned SSH host key and loopback-only forwarding, but a successful
+  tunnel and any phone run are NOT RUN here: the host has no sshd and no phone.
+- Admission is a preflight estimate from probe-reported free memory using the
+  executed split. A shard that genuinely exceeds probed memory was not
+  exercised (available test models are far smaller than host free memory), and
+  the backend can still fail or place tensors differently after admission.
+- The session journal covers controller-spawned worker caches only; a manual
+  remote worker owns its local cache. It is an unsigned record and keeps
+  pre-existing unchanged files on the assumption that they were complete.
 - No fault tolerance or replay: worker loss aborts the request. Manual remote
   workers still require `--allow-unverified-compute` because their logs are not
   available to the controller.
@@ -321,5 +336,8 @@ After pushing, check the `ci` workflow on the Phase II commit and record the run
 ID, artifact results and Android package hash. Do not mark the checkpoint green
 until all three jobs pass on that commit.
 
-For phones, follow `docs/termux.md` and `docs/security.md`. Mark P4 only after
-actual hardware evidence; do not infer it from host results.
+For phones, follow `docs/termux.md` and the pinned-key procedure in
+`docs/security.md`. Gate E (Android/Termux runtime, multi-phone placement and
+F16 capacity) remains blocked: it needs at least two real phones, an SSH server
+on each, and out-of-band host-key fingerprints. Mark P4 only after actual
+hardware evidence; do not infer it from host results.

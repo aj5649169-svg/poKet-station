@@ -40,7 +40,7 @@ greedy sampling.
 |---|---|
 | `cargo fmt --all -- --check` | PASS, no diff |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS, no warnings |
-| `cargo test --workspace --locked` | PASS: 20 backend + 6 CLI + 25 core = 51 passed, 0 failed |
+| `cargo test --workspace --locked` | PASS: 41 backend + 11 CLI + 25 core = 77 passed, 0 failed |
 | `cargo build --release --locked --workspace` | PASS |
 | `./scripts/build-backend.sh` | PASS: llama.cpp `b12658`, executor + `ggml-rpc-server`, manifest written |
 | `./scripts/test-distributed.sh` | PASS: F16 and F32, 2/3/4 workers with exact network measurement, direct/instrumented comparison, capability/session assertions, 3× benchmark, worker-status, unreachable-worker, malformed-GGUF and insufficient-memory failures |
@@ -448,3 +448,57 @@ They do not prove pooled phone memory, phone performance, thermal behaviour,
 Wi-Fi reliability, Android process survival, a model whose capacity exceeds one
 phone, SSH tunnel behaviour on Termux hardware, or that the Phase II checkpoint
 is green in CI. No alternative backend was benchmarked here.
+
+## Phase III Gates B-D: pinned transport, admission, persistent cache (2026-12-05)
+
+### What was implemented
+
+- **Gate B, transport.** `pocketstation tunnel` starts the OpenSSH client with
+  `-F /dev/null`, `StrictHostKeyChecking=yes`, a caller-supplied
+  `UserKnownHostsFile`, `GlobalKnownHostsFile=/dev/null`, batch mode, no agent,
+  X11 or local-command forwarding, and a
+  `127.0.0.1:<local>:127.0.0.1:<remote>` forward. A target is rejected unless
+  the SHA-256 fingerprint OpenSSH derives from that file equals the required
+  `--ssh-host-key`. There is no trust-on-first-use, and SSH targets are parsed
+  as `USER@HOST[:PORT]` and passed as one argv element.
+- **Gate C, admission and effective placement.** `run` bounds each worker's
+  shard from the split it will execute (ceiling share of per-block weights,
+  proportional KV, 32 MiB scratch and a 128 MiB reserve), compares it with the
+  worker's probe-reported free memory, and checks the controller's input-tensor
+  budget. `planned_bytes` is reported next to the loader's `allocated_bytes`;
+  a run whose effective allocation exceeds probed free memory is refused.
+- **Gate D, persistent cache and sessions.** Spawned workers can enable the
+  upstream cache with one private `DIR/worker-<i>` root each. `--session-dir`
+  writes a `0600` JSON record into a `0700` directory with model identity,
+  endpoints, output hash, status and before/after cache snapshots.
+  `sessions clean-cache` removes cache files that appeared during a session that
+  never completed, and refuses a completed session.
+
+### Host results
+
+| Check | Result |
+|---|---|
+| `cargo test --workspace --locked` | PASS: 41 backend, 11 CLI, 25 core (77 total) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `./scripts/test-distributed.sh` | PASS including new admission, cache/journal and host-key-pin assertions |
+| Tunnel pin mismatch | Refused before connecting; error listed the actual `SHA256:` fingerprint |
+| Tunnel without `--ssh-host-key` | Rejected with exit 2 |
+| Tunnel to a closed port with the correct pin | `StartupFailed` with `ssh: connect ... Connection refused`; bounded, no listener left |
+| Admission, 2 spawned workers, F32 15M | enforced; controller free 4,224,368,640 B / required 305,299,456 B; workers free 4,294,967,296 B, required 179,944,192 B and 216,809,344 B; allocated 15,938,355 B and 44,837,110 B |
+| Cache roots | `cache`, `cache/worker-0`, `cache/worker-1` all mode `0700` |
+| Cold/warm cache, F32, measured | worker 2 total tx 44,966,915 B cold vs 8,102,601 B warm; `model_loaded` 43,152,202 B vs 7,974,985 B; one 36,864,000-byte cache file; output SHA-256 identical |
+| Session journal | mode `0700`; record mode `0600`; `sessions list` showed the runs; `clean-cache` on a completed session was refused |
+| Interrupted session cleanup | A record forced to `started` with a seeded partial file removed 3 suspect files (36,864,042 B) and kept the unrelated `notes.txt` |
+
+### Not verified
+
+- A **successful** SSH tunnel and RPC through it: this host has no `sshd`, and
+  the project is not root. Only enforcement and failure paths ran.
+- Tunnel behaviour on Termux/Android and against a real phone host key.
+- Admission rejection with a genuinely oversized model shard: the available
+  public test models are far smaller than host free memory. The ceiling
+  arithmetic and controller check have unit coverage; the positive path ran
+  end to end.
+- Cache reuse for manual remote workers: the controller cannot inspect a remote
+  worker's local cache, so the journal covers spawned worker caches only.

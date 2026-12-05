@@ -62,7 +62,25 @@ the pinned server as hardened or authenticated.
   A mismatched metric is rejected. The ID is not a secret or an authentication
   token.
 - **No shell invocation**: workers and the executor are spawned with an argv
-  array, never a concatenated shell string.
+  array, never a concatenated shell string. SSH targets are validated as
+  `USER@HOST[:PORT]` and passed as a single argv element, so they cannot inject
+  SSH options.
+- **Pinned SSH transport (opt-in)**: `pocketstation tunnel` starts the OpenSSH
+  client with the strict options above and requires the fingerprint OpenSSH
+  derives from the pinned `known_hosts` entry to equal the operator-supplied
+  pin. It forwards only `127.0.0.1` to the worker's `127.0.0.1`. SSH
+  authenticates and encrypts the transport; the RPC data plane stays
+  unauthenticated.
+- **Preflight admission**: before any weight transfer, `run` bounds each
+  worker's shard from the split it will actually execute (ceiling share of
+  per-block weights, proportional KV, scratch and reserve) and compares it with
+  the free memory that worker reported. A shortfall fails the run; only an
+  explicit `--skip-admission` records and proceeds.
+- **Persistent session journal (opt-in)**: `run/benchmark --session-dir DIR`
+  writes one `0600` JSON record per run into a `0700` directory. Records contain
+  model identity, endpoints, cache-file name/size/mtime snapshots and output
+  hashes, never prompt or response text. `sessions clean-cache` removes cache
+  files that appeared during a session that never completed.
 - **Loopback-only measurement relay**: `--measure-network` binds an ephemeral
   `127.0.0.1` listener per worker and forwards to the configured endpoint. It
   is byte-transparent, does not parse protocol messages, and does not
@@ -112,56 +130,73 @@ internet route and no router port forwarding. Bind workers with
 `--allow-trusted-lan`. This is **reachability control, not cryptographic
 security**: anyone who can reach the port can send RPC commands.
 
-### 3. SSH tunnel (recommended for phones)
+### 3. Pinned SSH tunnel (recommended for phones)
 
-An SSH tunnel authenticates the controller to each phone's SSH server, encrypts
-the link, and keeps the raw RPC listener on the phone's loopback interface. It
-does not authenticate the RPC application protocol, so a compromised phone
-account or a local process on the phone can still send malicious RPC commands.
+SSH authenticates the controller to each phone, encrypts the link, and keeps the
+raw RPC listener on the phone's loopback interface. It does not authenticate the
+RPC application protocol: a compromised phone account or a local process on the
+phone can still send malicious RPC commands.
 
-On each worker phone (Termux):
+Prepare the worker phone (Termux):
 
 ```bash
 pkg install -y openssh
 mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-# Paste the controller's public key into authorized_keys:
+# Paste the controller's public key as ONE line. Do not use ssh-copy-id: it
+# trusts the host key on first use, which this project does not accept.
 cat >> "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
 whoami                 # e.g. u0_a123
 sshd                   # Termux sshd default port: 8022
 ```
 
-On the controller phone:
+Transfer the phone's **host** public key
+(`$PREFIX/etc/ssh/ssh_host_ed25519_key.pub`) to the controller out of band, then
+pin it there:
 
 ```bash
-pkg install -y openssh
-ssh-keygen -t ed25519 -C pocketstation   # if you do not already have a key
-ssh-copy-id -p 8022 u0_a123@192.168.43.21
+mkdir -p "$HOME/.ssh/pocketstation" && chmod 700 "$HOME/.ssh/pocketstation"
+# Non-default SSH ports are stored as [host]:port.
+printf '%s %s\n' '[192.168.43.21]:8022' 'ssh-ed25519 AAAA...' \
+  >> "$HOME/.ssh/pocketstation/known_hosts"
+chmod 600 "$HOME/.ssh/pocketstation/known_hosts"
 
-# Verify the host key fingerprint out of band before trusting it.
-ssh -p 8022 u0_a123@192.168.43.21 \
-  'ssh-keygen -lf "$PREFIX/etc/ssh/ssh_host_ed25519_key.pub"'
-
-# Forward a local port to the worker's loopback RPC port.
-ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-  -L 15052:127.0.0.1:50052 -p 8022 u0_a123@192.168.43.21
+# Compare this with `ssh-keygen -lf /path/to/ssh_host_ed25519_key.pub` on the
+# phone; both must print the same SHA256: fingerprint.
+ssh-keygen -lF '[192.168.43.21]:8022' -f "$HOME/.ssh/pocketstation/known_hosts"
 ```
 
-For three phones, open a second tunnel on another local port:
+Establish the tunnels. The command verifies the pinned key, probes the RPC
+protocol through the tunnel and holds the forwarding until Ctrl+C:
 
 ```bash
-ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-  -L 15053:127.0.0.1:50052 -p 8022 u0_a456@192.168.43.22
+pocketstation tunnel \
+  --ssh u0_a123@192.168.43.21:8022 \
+  --ssh-host-key 'SHA256:...' \
+  --known-hosts "$HOME/.ssh/pocketstation/known_hosts" \
+  --identity "$HOME/.ssh/id_ed25519" \
+  --remote-port 50052
 ```
 
-Start each worker bound to **loopback** (no `--allow-trusted-lan`):
+It prints `127.0.0.1:<local>` for each phone. `--probe-only` verifies and closes
+the tunnels instead of holding them. The enforcement is in code: OpenSSH runs
+with `-F /dev/null` (no user config can weaken this), `StrictHostKeyChecking=yes`,
+`UserKnownHostsFile=<that file>`, `GlobalKnownHostsFile=/dev/null`,
+`BatchMode=yes`, `PasswordAuthentication=no`, `ControlMaster=no`,
+`PermitLocalCommand=no`, no agent/X11 forwarding, and a
+`127.0.0.1:<local>:127.0.0.1:<remote>` forward. An unknown host, a missing pin or
+a different key fails before any RPC byte is forwarded. There is no trust on
+first use.
+
+For a second phone, repeat `--ssh` and add the matching `--ssh-host-key` in the
+same order. Start every worker bound to **loopback** (no `--allow-trusted-lan`):
 
 ```bash
 pocketstation worker --bind 127.0.0.1 --port 50052 --threads 2
 ```
 
-Then run the controller against the local tunnel endpoints; they are loopback,
-so no trusted-LAN flag is required:
+Then run the controller against the printed loopback endpoints; they are
+loopback, so no trusted-LAN flag is required:
 
 ```bash
 pocketstation status --worker 127.0.0.1:15052 --worker 127.0.0.1:15053
@@ -173,15 +208,21 @@ pocketstation run --model "$HOME/models/model.gguf" --ctx 512 \
 
 Operational requirements:
 
-- Verify fingerprints out of band; do not accept an unknown host key blindly.
-- Prefer key authentication; do not enable password authentication on a shared
-  network.
+- Compare fingerprints out of band; never use `ssh-copy-id`,
+  `StrictHostKeyChecking=no` or `accept-new`.
+- Use key authentication only. Batch mode refuses password prompts, and an
+  identity file that is group or world accessible is rejected.
 - Keep `-L` bound to loopback (the default). Do not enable `GatewayPorts`.
 - The tunnel protects transit, not the RPC endpoint. Anyone with access to the
   phone account or its loopback can still attack the worker.
 - `status` performs a read-only HELLO and device-memory probe, so it verifies
   protocol compatibility and coarse capacity through the tunnel. It does not
   authenticate the peer or prove inference capability.
+
+Verified on the development host: a pin mismatch, a missing pin and a
+port-qualified host lookup are refused before connecting, and an unreachable
+pinned host fails within the bound. A **successful** tunnel and every phone run
+are `NOT RUN`: the host has no sshd and no phone. See `docs/verification.md`.
 
 ## What is not protected
 
@@ -199,6 +240,13 @@ Operational requirements:
   filename is a 64-bit FNV hash, not a cryptographic checksum, and writes are
   not atomic. Treat the cache directory as private model storage and clear it
   after an interrupted run.
+- The session journal makes restart cleanup conservative, not the cache safe:
+  a file that existed before an interrupted session and was not modified is kept
+  on the assumption that it was complete. The journal is not signed and does not
+  protect the cache contents.
+- Admission is a preflight estimate from probe-reported free memory. The
+  backend can still fail to allocate, and effective allocation can differ from
+  the request.
 
 ## Operational guidance
 

@@ -199,9 +199,12 @@ fit each phone's declared budget, not the sum of installed RAM.
 
 ## SSH-tunnel variant
 
-For a network that is not fully trusted, keep workers on `127.0.0.1` and forward
-one local port per phone as described in [`security.md`](security.md). The
-controller then uses loopback endpoints:
+For a network that is not fully trusted, keep workers on `127.0.0.1` and let
+`pocketstation tunnel` open one pinned SSH forward per phone, as described in
+[`security.md`](security.md). The phone's host key must be pinned out of band;
+there is no trust on first use. The command prints the loopback endpoints and
+probes the RPC protocol through each tunnel before holding it open. The
+controller then uses those loopback endpoints:
 
 ```bash
 export WORKERS="127.0.0.1:15052,127.0.0.1:15053,127.0.0.1:15054"
