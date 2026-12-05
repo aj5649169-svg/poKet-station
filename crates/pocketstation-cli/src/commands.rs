@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use pocketstation_backend::cache::{clear_cache, inspect_cache, prune_cache};
 use pocketstation_backend::{
     escape_bytes, hostinfo, new_session_id, probe_rpc, run_inference, sha256_file, BackendError,
     BackendPaths, ExecutorMetric, InferenceRequest, PhaseRecord, RpcCapabilities, RpcProbeError,
@@ -19,7 +20,10 @@ use crate::report::{
     BenchmarkReport, MetricReport, ModelReport, NetworkPhaseReport, OutputReport, PromptReport,
     RunReport, VerificationReport, WorkerNetworkReport, WorkerReport,
 };
-use crate::{BaselineArgs, BenchmarkArgs, CommandError, PlanArgs, RunArgs, StatusArgs, WorkerArgs};
+use crate::{
+    BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, PlanArgs, RunArgs,
+    StatusArgs, WorkerArgs,
+};
 
 pub struct CliOptions {
     pub backend_dir: Option<PathBuf>,
@@ -154,22 +158,167 @@ pub fn worker(options: &CliOptions, args: WorkerArgs) -> Result<(), CommandError
     }
 
     let backend = backend(options)?;
+    let cache_root = args
+        .cache_dir
+        .as_deref()
+        .map(prepare_cache_root)
+        .transpose()?;
+    if let Some(max_bytes) = &args.cache_max_bytes {
+        let root = cache_root
+            .as_deref()
+            .ok_or_else(|| CommandError::usage("--cache-max-bytes requires --cache-dir"))?;
+        let max_bytes = parse_size(max_bytes)?;
+        let cleanup = prune_cache(root, max_bytes).map_err(CommandError::runtime)?;
+        eprintln!(
+            "cache preflight: removed {} file(s), {} B; {} file(s), {} B remain (preflight bound, not a live quota)",
+            cleanup.removed_files,
+            cleanup.removed_bytes,
+            cleanup.remaining_files,
+            cleanup.remaining_bytes
+        );
+    }
+    let command = build_worker_command(
+        &backend.rpc_server,
+        &bind,
+        args.port,
+        args.threads,
+        cache_root.as_deref(),
+    );
+    exec_worker(command, &backend.rpc_server)
+}
 
-    let mut command = std::process::Command::new(&backend.rpc_server);
+pub fn cache(options: &CliOptions, args: CacheArgs) -> Result<(), CommandError> {
+    match args.action {
+        CacheAction::Status { dir } => {
+            let stats = inspect_cache(&dir).map_err(CommandError::runtime)?;
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).map_err(CommandError::runtime)?
+                );
+            } else {
+                println!("cache root: {}", stats.root);
+                println!("rpc directory: {}", stats.rpc_directory);
+                println!("files: {} ({} B)", stats.files, stats.bytes);
+                println!(
+                    "ignored entries: {} (symlinks: {})",
+                    stats.ignored_entries, stats.symlinks
+                );
+            }
+        }
+        CacheAction::Clear { dir } => {
+            report_cleanup(
+                options,
+                &dir,
+                clear_cache(&dir).map_err(CommandError::runtime)?,
+            )?;
+        }
+        CacheAction::Prune { dir, max_bytes } => {
+            let max_bytes = parse_size(&max_bytes)?;
+            report_cleanup(
+                options,
+                &dir,
+                prune_cache(&dir, max_bytes).map_err(CommandError::runtime)?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn report_cleanup(
+    options: &CliOptions,
+    dir: &Path,
+    cleanup: pocketstation_backend::cache::CacheCleanup,
+) -> Result<(), CommandError> {
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cleanup).map_err(CommandError::runtime)?
+        );
+    } else {
+        println!(
+            "cache {}: removed {} file(s), {} B; {} file(s), {} B remain",
+            dir.display(),
+            cleanup.removed_files,
+            cleanup.removed_bytes,
+            cleanup.remaining_files,
+            cleanup.remaining_bytes
+        );
+    }
+    Ok(())
+}
+
+/// Prepare the upstream cache root.
+///
+/// The pinned `rpc-server` takes `-c` as a Boolean and reads the root from
+/// `LLAMA_CACHE`; it then appends `rpc/`. The path must therefore be passed
+/// through the environment, never as a positional argument.
+fn prepare_cache_root(path: &Path) -> Result<PathBuf, CommandError> {
+    if path.as_os_str().is_empty() {
+        return Err(CommandError::usage("cache directory is empty"));
+    }
+    std::fs::create_dir_all(path).map_err(|error| {
+        CommandError::usage(format!(
+            "cannot create cache directory {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !path.is_dir() {
+        return Err(CommandError::usage(format!(
+            "cache path {} is not a directory",
+            path.display()
+        )));
+    }
+    let probe = path.join(format!(
+        ".pocketstation-write-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(error) => {
+            return Err(CommandError::usage(format!(
+                "cache directory {} is not writable: {error}",
+                path.display()
+            )));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+fn build_worker_command(
+    binary: &Path,
+    bind: &IpAddr,
+    port: u16,
+    threads: u32,
+    cache_root: Option<&Path>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
     command
         .arg("-H")
         .arg(bind.to_string())
         .arg("-p")
-        .arg(args.port.to_string())
+        .arg(port.to_string())
         .arg("-t")
-        .arg(args.threads.to_string());
-    if let Some(cache) = &args.cache_dir {
-        command.arg("-c").arg(cache);
+        .arg(threads.to_string());
+    if let Some(cache_root) = cache_root {
+        // Upstream: `-c` is a Boolean; LLAMA_CACHE is the root and the server
+        // appends `rpc/` itself.
+        command.arg("-c").env("LLAMA_CACHE", cache_root);
     }
     if std::env::var_os("GGML_RPC_DEBUG").is_none() {
         command.env("GGML_RPC_DEBUG", "2");
     }
-    exec_worker(command, &backend.rpc_server)
+    command
 }
 
 #[cfg(unix)]
@@ -1101,6 +1250,72 @@ fn print_run(options: &CliOptions, report: &RunReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    fn temp_cache(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("pocketstation-cache-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn cache_root_is_passed_through_the_environment_not_argv() {
+        let root = temp_cache("argv");
+        let _ = std::fs::remove_dir_all(&root);
+        let prepared = prepare_cache_root(&root).expect("cache root");
+        assert!(root.is_dir());
+        let command = build_worker_command(
+            Path::new("/tmp/ggml-rpc-server"),
+            &"127.0.0.1".parse().unwrap(),
+            50052,
+            3,
+            Some(&prepared),
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["-H", "127.0.0.1", "-p", "50052", "-t", "3", "-c"]
+        );
+        assert!(
+            !args.iter().any(|arg| arg == &root.to_string_lossy()),
+            "cache path must not be a positional argument: {args:?}"
+        );
+        let cache_env = command
+            .get_envs()
+            .find(|(key, _)| *key == OsStr::new("LLAMA_CACHE"))
+            .and_then(|(_, value)| value);
+        assert_eq!(cache_env, Some(root.as_os_str()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn worker_without_cache_has_no_cache_flag_or_environment_override() {
+        let command = build_worker_command(
+            Path::new("/tmp/ggml-rpc-server"),
+            &"127.0.0.1".parse().unwrap(),
+            50052,
+            2,
+            None,
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "-c"));
+        assert!(!command
+            .get_envs()
+            .any(|(key, _)| key == OsStr::new("LLAMA_CACHE")));
+    }
+
+    #[test]
+    fn cache_root_rejects_a_regular_file() {
+        let path = temp_cache("file");
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::write(&path, b"not a directory").expect("temp file");
+        assert!(prepare_cache_root(&path).is_err());
+        let _ = std::fs::remove_file(path);
+    }
 
     fn config() -> RunConfig {
         RunConfig {

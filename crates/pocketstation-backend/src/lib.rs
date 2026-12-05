@@ -4,6 +4,7 @@
 //! launches or connects to `ggml-rpc-server`, runs the native executor and
 //! validates evidence from both processes.
 
+pub mod cache;
 pub mod executor;
 pub mod hostinfo;
 pub mod network;

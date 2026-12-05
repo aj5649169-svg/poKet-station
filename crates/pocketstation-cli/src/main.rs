@@ -36,7 +36,7 @@ struct Cli {
 enum Command {
     /// Run one RPC worker in the foreground.
     Worker(WorkerArgs),
-    /// Probe worker TCP reachability (not RPC authentication or version).
+    /// Probe worker RPC protocol, device count and memory (read-only, unauthenticated).
     Status(StatusArgs),
     /// Estimate contiguous layer placement for declared worker memory.
     Plan(PlanArgs),
@@ -46,6 +46,8 @@ enum Command {
     Run(RunArgs),
     /// Repeat a distributed run and report median timings.
     Benchmark(BenchmarkArgs),
+    /// Inspect, prune or clear the pinned RPC server's tensor cache.
+    Cache(CacheArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -60,9 +62,41 @@ struct WorkerArgs {
     /// Required to bind a non-loopback address. The RPC data plane is unauthenticated.
     #[arg(long)]
     allow_trusted_lan: bool,
-    /// Enables the upstream RPC server's local file cache.
-    #[arg(long)]
+    /// Enables the upstream tensor cache under DIR (upstream appends /rpc).
+    /// Upstream writes are not atomic and are not authenticated.
+    #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+    /// Preflight-prune cache files to this budget before starting. This is not
+    /// a live quota; upstream may grow the cache while inference is running.
+    #[arg(long, value_name = "SIZE")]
+    cache_max_bytes: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct CacheArgs {
+    #[command(subcommand)]
+    action: CacheAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheAction {
+    /// Report recognized upstream cache files under DIR/rpc.
+    Status {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Remove recognized upstream cache files under DIR/rpc.
+    Clear {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Prune oldest recognized cache files until DIR/rpc fits in SIZE.
+    Prune {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, value_name = "SIZE")]
+        max_bytes: String,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -205,6 +239,7 @@ fn main() -> ExitCode {
         Command::Baseline(args) => commands::baseline(&options, args),
         Command::Run(args) => commands::run(&options, args),
         Command::Benchmark(args) => commands::benchmark(&options, args),
+        Command::Cache(args) => commands::cache(&options, args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -215,6 +250,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct CommandError {
     message: String,
     code: u8,

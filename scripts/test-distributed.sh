@@ -168,7 +168,13 @@ run_precision f32 "$((BASE_PORT + 40))"
 # Status must verify the pinned RPC protocol and report device capacity without
 # loading a model. A closed port must fail, not print a successful capability.
 STATUS_PORT=59995
+CACHE_ROOT="${EVIDENCE}/cache-root"
+rm -rf "${CACHE_ROOT}"
+mkdir -p "${CACHE_ROOT}/rpc"
+dd if=/dev/zero of="${CACHE_ROOT}/rpc/0123456789abcdef" bs=1024 count=4 status=none
+printf 'keep' > "${CACHE_ROOT}/rpc/notes.txt"
 "${BIN}" worker --bind 127.0.0.1 --port "${STATUS_PORT}" --threads 1 \
+    --cache-dir "${CACHE_ROOT}" --cache-max-bytes 1KiB \
     > "${EVIDENCE}/status-worker.log" 2>&1 &
 STATUS_PID=$!
 cleanup_status() {
@@ -177,6 +183,26 @@ cleanup_status() {
 }
 trap cleanup_status EXIT
 sleep 1
+if [[ ! -d "${CACHE_ROOT}/rpc" ]]; then
+    echo "worker did not create the upstream cache subdirectory" >&2
+    exit 1
+fi
+if [[ -e "${CACHE_ROOT}/rpc/0123456789abcdef" ]]; then
+    echo "worker cache preflight did not prune the oversized cache file" >&2
+    exit 1
+fi
+if [[ ! -f "${CACHE_ROOT}/rpc/notes.txt" ]]; then
+    echo "worker cache preflight removed an unrecognized entry" >&2
+    exit 1
+fi
+if ! tr '\0' '\n' < "/proc/${STATUS_PID}/environ" | grep -Fxq "LLAMA_CACHE=${CACHE_ROOT}"; then
+    echo "worker did not export LLAMA_CACHE" >&2
+    exit 1
+fi
+if tr '\0' '\n' < "/proc/${STATUS_PID}/cmdline" | grep -Fxq "${CACHE_ROOT}"; then
+    echo "cache path was passed as a positional argv argument" >&2
+    exit 1
+fi
 "${BIN}" status --worker "127.0.0.1:${STATUS_PORT}" --json \
     > "${EVIDENCE}/status.json"
 python3 - "${EVIDENCE}/status.json" <<'PY'
