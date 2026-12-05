@@ -32,7 +32,8 @@ use sha2::{Digest, Sha256};
 use crate::report::{
     AdmissionReport, AdmissionWorkerReport, BenchmarkReport, MetricReport, ModelReport,
     NetworkPhaseReport, OutputReport, PromptReport, ResidentLoadReport, ResidentReport,
-    ResidentRequestReport, RunReport, VerificationReport, WorkerNetworkReport, WorkerReport,
+    ResidentRequestReport, ResidentReuseReport, RunReport, VerificationReport, WorkerNetworkReport,
+    WorkerReport,
 };
 use crate::{
     BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, LinkProbeArgs, PlanArgs,
@@ -69,7 +70,9 @@ fn map_backend(error: BackendError) -> CommandError {
 }
 
 fn validate_executor_metric(metric: &ExecutorMetric, session_id: &str) -> Result<(), CommandError> {
-    if metric.schema != 2 {
+    // Schema 3 adds prompt_eval_us; schema 2 remains readable so an older
+    // pinned executor still produces a valid report without the new timing.
+    if !matches!(metric.schema, 2 | 3) {
         return Err(CommandError::evidence(format!(
             "native executor reported unsupported metric schema {}",
             metric.schema
@@ -1819,6 +1822,11 @@ fn collect_resident_prompts(args: &ResidentArgs) -> Result<Vec<String>, CommandE
 /// and context load once and every request clears KV memory instead of
 /// restarting the process.
 pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandError> {
+    if args.reuse_fault_rollback && !args.reuse_prefix {
+        return Err(CommandError::usage(
+            "--reuse-fault-rollback requires --reuse-prefix",
+        ));
+    }
     let prompts = collect_resident_prompts(&args)?;
     let config = RunConfig::from(&args);
     let backend = backend(options)?;
@@ -1981,6 +1989,8 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
         tensor_split: split.clone(),
         baseline: false,
         max_requests: u32::try_from(prompts.len()).unwrap_or(u32::MAX),
+        reuse_prefix: args.reuse_prefix,
+        reuse_fault_rollback: args.reuse_fault_rollback,
         request_timeout,
         startup_timeout: request_timeout,
         cancel: Some(options.cancelled.clone()),
@@ -2004,6 +2014,17 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
         return Err(CommandError::evidence(
             "resident executor reported no model identity in READY",
         ));
+    }
+    if args.reuse_prefix && !ready.reuse_active {
+        // A documented safe fallback, not a silent success path: the report
+        // records the fallback reason for every request it served.
+        eprintln!(
+            "resident: prefix reuse requested but not active ({}); serving independent requests",
+            ready
+                .reuse_fallback
+                .as_deref()
+                .unwrap_or("unsupported_model")
+        );
     }
     let after_ready = proxy_set
         .as_ref()
@@ -2061,6 +2082,11 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
             output_escaped: escape_bytes(&reply.text),
             prompt_tokens: reply.prompt_tokens,
             output_tokens: reply.output_tokens,
+            matched_prefix_tokens: reply.matched_prefix_tokens,
+            reused_prefix_tokens: reply.reused_prefix_tokens,
+            evaluated_prompt_tokens: reply.evaluated_prompt_tokens,
+            reuse_reason: reply.reuse_reason.clone(),
+            prefill_ms: reply.prefill_us as f64 / 1000.0,
             ttft_ms: reply.ttft_us as f64 / 1000.0,
             total_ms: reply.total_us as f64 / 1000.0,
             decode_tokens_per_second: f64::from(reply.output_tokens) / decode_seconds,
@@ -2203,7 +2229,7 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
     };
 
     let report = ResidentReport {
-        schema: 1,
+        schema: 2,
         session_id: session_id.clone(),
         mode: if spawned {
             "multiprocess_host".to_owned()
@@ -2218,12 +2244,37 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
         requested_tensor_split: split,
         admission,
         resident: ResidentLoadReport {
-            protocol: 1,
+            protocol: ready.protocol,
+            backend: "llama.cpp".to_owned(),
+            backend_pin: ready.backend_pin.clone(),
+            model_loads: 1,
+            context_loads: 1,
             model_bytes: ready.model_bytes,
             params: ready.params,
             model_load_ms: ready.load_ms,
             worker_tx_bytes: load_tx,
             worker_rx_bytes: load_rx,
+        },
+        reuse: ResidentReuseReport {
+            requested: args.reuse_prefix,
+            active: ready.reuse_active,
+            fallback_reason: ready.reuse_fallback.clone(),
+            prompt_tokens: requests
+                .iter()
+                .map(|request| u64::from(request.prompt_tokens))
+                .sum(),
+            matched_prefix_tokens: requests
+                .iter()
+                .map(|request| u64::from(request.matched_prefix_tokens))
+                .sum(),
+            reused_prefix_tokens: requests
+                .iter()
+                .map(|request| u64::from(request.reused_prefix_tokens))
+                .sum(),
+            evaluated_prompt_tokens: requests
+                .iter()
+                .map(|request| u64::from(request.evaluated_prompt_tokens))
+                .sum(),
         },
         workers: worker_reports,
         requests,
@@ -2237,7 +2288,16 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
             distributed_compute_verified: compute_verified,
             notes: vec![
                 "The model and llama.cpp context were created once for the whole session; requests do not reload weights.".to_owned(),
-                "Each request clears KV memory before its prompt, so requests are independent rather than a shared conversation.".to_owned(),
+                if ready.reuse_active {
+                    "Requests reuse a matching token-ID prefix from KV memory and evaluate only the differing suffix; every request still carries its full prompt and callers own conversation construction.".to_owned()
+                } else if args.reuse_prefix {
+                    format!(
+                        "Prefix reuse was requested but is inactive ({}); each request clears KV memory and is independent.",
+                        ready.reuse_fallback.as_deref().unwrap_or("unsupported_model")
+                    )
+                } else {
+                    "Each request clears KV memory before its prompt, so requests are independent rather than a shared conversation.".to_owned()
+                },
                 "Allocations are reported by the pinned llama.cpp loader for this one resident process.".to_owned(),
                 if config.measure_network {
                     "Network bytes are exact payload counts from the loopback relay; the load window ends at the READY frame.".to_owned()
@@ -2252,10 +2312,18 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
         record.finished_unix_seconds = Some(unix_seconds());
         record.cache_after = snapshot_cache(&cache_roots).map_err(map_journal)?;
         record.output_sha256 = Some(hash_bytes(&outputs));
-        record.notes.push(format!(
-            "Served {} independent request(s) from one resident executor.",
-            report.requests.len()
-        ));
+        record.notes.push(if report.reuse.active {
+            format!(
+                "Served {} request(s) from one resident executor with token-prefix reuse ({} prompt tokens reused).",
+                report.requests.len(),
+                report.reuse.reused_prefix_tokens
+            )
+        } else {
+            format!(
+                "Served {} independent request(s) from one resident executor.",
+                report.requests.len()
+            )
+        });
         journal.write(record).map_err(map_journal)?;
     }
 
@@ -2276,14 +2344,34 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
         "resident: model loaded once in {:.1} ms ({} B, {} params)",
         report.resident.model_load_ms, report.resident.model_bytes, report.resident.params
     );
+    println!(
+        "reuse: requested={} active={} matched={} reused={} evaluated={} of {} prompt tokens{}",
+        report.reuse.requested,
+        report.reuse.active,
+        report.reuse.matched_prefix_tokens,
+        report.reuse.reused_prefix_tokens,
+        report.reuse.evaluated_prompt_tokens,
+        report.reuse.prompt_tokens,
+        report
+            .reuse
+            .fallback_reason
+            .as_ref()
+            .map(|reason| format!(" fallback={reason}"))
+            .unwrap_or_default()
+    );
     for request in &report.requests {
         println!(
-            "#{index} {id} prompt={prompt}B output={output}B tokens={tokens} ttft={ttft:.1} ms total={total:.1} ms decode={tps:.1} tok/s sha={sha}",
+            "#{index} {id} prompt={prompt}B prompt_tokens={ptokens} reused={reused} evaluated={evaluated} reason={reason} output={output}B tokens={tokens} prefill={prefill:.1} ms ttft={ttft:.1} ms total={total:.1} ms decode={tps:.1} tok/s sha={sha}",
             index = request.index,
             id = short_hash(&request.request_id),
             prompt = request.prompt_bytes,
+            ptokens = request.prompt_tokens,
+            reused = request.reused_prefix_tokens,
+            evaluated = request.evaluated_prompt_tokens,
+            reason = request.reuse_reason,
             output = request.output_bytes,
             tokens = request.output_tokens,
+            prefill = request.prefill_ms,
             ttft = request.ttft_ms,
             total = request.total_ms,
             tps = request.decode_tokens_per_second,
@@ -2859,6 +2947,7 @@ mod tests {
             backend_pin: EXPECTED_LLAMA_PIN.to_owned(),
             ttft_us: 1,
             total_us: 2,
+            prompt_eval_us: Some(1),
             prompt_tokens: 1,
             output_tokens: 1,
             ctx: 8,
@@ -2879,6 +2968,13 @@ mod tests {
         let mut old = metric("abc");
         old.schema = 1;
         assert!(validate_executor_metric(&old, "abc").is_err());
+        let mut future = metric("abc");
+        future.schema = 4;
+        assert!(validate_executor_metric(&future, "abc").is_err());
+        let mut previous = metric("abc");
+        previous.schema = 2;
+        previous.prompt_eval_us = None;
+        assert!(validate_executor_metric(&previous, "abc").is_ok());
     }
 
     #[test]

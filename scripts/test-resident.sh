@@ -15,7 +15,9 @@ PROMPT_A="${PROMPT_A:-Once upon a time}"
 PROMPT_B="${PROMPT_B:-The little robot}"
 CTX="${CTX:-64}"
 TOKENS="${TOKENS:-8}"
-BASE_PORT="${BASE_PORT:-50072}"
+# Below the usual Linux ephemeral range (32768-60999) so a client socket in
+# TIME_WAIT cannot collide with a worker's listener.
+BASE_PORT="${BASE_PORT:-15072}"
 EVIDENCE="${ROOT}/target/evidence/resident"
 rm -rf "${EVIDENCE}"
 mkdir -p "${EVIDENCE}"
@@ -52,7 +54,7 @@ oneshot = json.loads((evidence / "oneshot.json").read_text())
 requests = resident["requests"]
 assert len(requests) == 3, f"expected 3 requests, got {len(requests)}"
 assert resident["resident"]["model_bytes"] > 0, "no model identity in READY"
-assert resident["resident"]["protocol"] == 1
+assert resident["resident"]["protocol"] == 2
 assert resident["verification"]["distributed_allocation_verified"]
 assert resident["verification"]["distributed_compute_verified"]
 

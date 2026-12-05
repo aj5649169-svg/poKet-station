@@ -131,6 +131,36 @@ threads. There is no silent local fallback: a distributed run requires at least
 two endpoints with nonzero reported allocation; a spawned-worker run additionally
 requires every worker to have received `GRAPH_COMPUTE`.
 
+## Resident sequence reuse
+
+`--resident` keeps one `Engine` per executor process. Independent mode (the
+default) calls `llama_memory_clear` before every prompt. `--reuse-prefix` keeps
+the token IDs actually decoded into sequence 0 and plans each request from
+token IDs only:
+
+1. Tokenize the complete new prompt with the pinned tokenizer and
+   special-token rules (`add_special = true`), so BOS is inserted exactly once.
+2. Compare token IDs against the evaluated history; the longest common prefix
+   is `matched`.
+3. If the whole prompt matched, set `evaluate_from = n_prompt - 1`: the final
+   prompt token is removed and evaluated again because the previous reply's
+   logits belong to its last sampled token. Otherwise `evaluate_from = matched`.
+4. `llama_memory_seq_rm(mem, 0, evaluate_from, -1)` removes the stale suffix.
+   A `false` result (or the `--reuse-fault-rollback` lab seam) clears the
+   cache, resets the accounting and re-evaluates the full prompt.
+5. Prefill `[evaluate_from, n_prompt)` at absolute positions, then decode
+   greedily as before. Only tokens whose decode succeeded enter the history;
+   the final sampled token, an EOG token and emitted text bytes never do.
+6. The `OK` frame reports `matched_prefix`, `reused_prefix`,
+   `evaluated_prompt`, `prefill_us` and a fixed `reuse_reason`; the controller
+   rejects a frame where `reused + evaluated != prompt_tokens`.
+
+Encoder-decoder models are served by the independent path with
+`reuse_fallback=encoder_decoder`. There is no disk KV persistence, no
+cross-session or cross-model reuse, no speculative decoding and no sampler
+change; `RESET`, `CLOSE`, cancellation, timeouts and every native failure clear
+or discard the sequence history together with the cache.
+
 ## Session identity
 
 Every `run`, `baseline` and benchmark iteration generates a 128-bit session ID
@@ -156,6 +186,9 @@ peer-authentication mechanism.
 | Worker device memory | Read-only `GET_DEVICE_MEMORY` | Coarse free/total capacity before model load |
 | Session ID | Controller random ID + executor metric | Correlates one invocation's evidence; not authentication |
 | TTFT | executor `ggml_time_us` | Prompt processing through first sampled token |
+| Prefill time | executor `ggml_time_us` | Wall time of the prompt evaluation call (suffix decode, or ENCODE for encoder-decoder models) |
+| Matched/reused/evaluated prompt tokens | executor `OK` frame | Token-ID bookkeeping; `reused + evaluated = prompt_tokens` and `reused <= matched` |
+| Reuse reason | executor `OK` frame | `cold_start`, `partial_hit`, `full_hit_replay`, `no_prefix`, `rollback_failed`, `encoder_decoder` or `independent` |
 | Decode rate | executor timings | `output_tokens - 1` divided by post-TTFT wall time |
 | Prompt/output | byte counts and SHA-256 | Reports never store prompt text |
 | Model | GGUF descriptors + SHA-256 | Exact file identity |

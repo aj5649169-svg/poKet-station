@@ -40,12 +40,15 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
   `8387c96`+; 96 unit tests, Clippy/fmt clean, `scripts/test-{remote,placement,link-lab,quota}.sh`
   PASS. No physical device, sshd or phone was available: remote success path and
   all device runtime remain NOT RUN.
-- Phase III resident runtime (Workstream A) is implemented but **not yet
-  CI-verified**: native `Engine` refactor with `--resident`, line protocol v1,
-  exact per-request `llama_memory_clear`, Rust `ResidentSession`, CLI
-  `resident`, `scripts/test-resident.sh`. Local: 82 tests, Clippy `-D warnings`,
-  fmt, release build and the resident integration test PASS; see
-  `docs/verification.md`.
+- Phase III resident runtime (Workstream A): native `Engine` refactor with
+  `--resident`, bounded line protocol, exact per-request `llama_memory_clear`,
+  Rust `ResidentSession`, CLI `resident`, `scripts/test-resident.sh`. CI run
+  `47531729110` completed successfully on `dccab43` (protocol v1 at that head).
+- Phase III resident prefix reuse (Workstream A2): implemented in this commit.
+  Local: 101 tests, Clippy/fmt/release build PASS, `scripts/test-resident.sh`
+  PASS with protocol 2, `scripts/test-prefix-reuse.sh` PASS on the F32 fixture
+  and TinyStories 15M F32 (5 trials). The CI run ID/status for this head is in
+  the handover report.
 - Backend: llama.cpp `03813c56e47f6cd7a9b9bc2ad8edcebed88ce342` (tag `b12658`),
   MIT. The pin is outside the CVE-2026-137567 affected range.
 - Rust toolchain: 1.90.0; `Cargo.lock` committed; native manifest records both
@@ -73,7 +76,8 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 | Phase III-B pinned SSH transport | IMPLEMENTED, HOST-VERIFIED (enforcement paths) | OpenSSH with `-F /dev/null`, `StrictHostKeyChecking=yes`, pinned `known_hosts`, batch mode, loopback-only `-L`; wrong pin, missing pin and port-qualified lookup refused; closed port fails bounded. Successful tunnel NOT RUN (no sshd) |
 | Phase III-C execution admission/effective placement | HOST-VERIFIED | Shard bound uses the executed split; 2 workers: required 179,944,192 B / 216,809,344 B vs 4,294,967,296 B free, allocated 15,938,355 B / 44,837,110 B; allocation above probed free memory is refused |
 | Phase III-D persistent sessions and cache reuse | HOST-VERIFIED | Per-worker `0700` cache roots; cold 44,966,915 B vs warm 8,102,601 B worker tx (36,864,000 B file, identical output); `0700` journal with `0600` records; interrupted-run cleanup removed only post-snapshot files and completed sessions are refused |
-| Phase III-A resident runtime | IMPLEMENTED, HOST-VERIFIED (not CI-verified) | One executor process per session: single model/context load, bounded `GEN`/`RESET`/`CLOSE` frames, per-request KV clear, one-shot output parity, repeated-prompt independence, worker-loss abort and port reuse; see `docs/verification.md` |
+| Phase III-A resident runtime | IMPLEMENTED, HOST-VERIFIED, CI-VERIFIED on `dccab43` (run 47531729110) | One executor process per session: single model/context load, bounded `GEN`/`RESET`/`CLOSE` frames, per-request KV clear, one-shot output parity, repeated-prompt independence, worker-loss abort and port reuse; see `docs/verification.md` |
+| Phase III-A2 resident prefix reuse | IMPLEMENTED, HOST-VERIFIED (CI pending at write time) | Opt-in token-ID prefix reuse with final-token replay, exact `reused + evaluated = prompt_tokens` accounting and clear-and-full-prefill fallback; encoder-decoder fallback implemented but not exercised (no such GGUF offline); 101 tests; fixture and 15M F32 benchmark (640/1070 prompt tokens reused, eligible prefill 11.00 -> 4.75 ms median); see `docs/verification.md` |
 | Phase III-B remote worker evidence | IMPLEMENTED, HOST-VERIFIED (refusal paths; success NOT RUN) | `remote` refuses any probe without a pinned SHA-256 host key, strict checking and a trusted known_hosts file, before connecting; evidence class is `authenticated_ssh_transport_unauthenticated_rpc`; no sshd/phone here |
 | Phase III-C adaptive auto-placement | HOST-VERIFIED | `--auto-plan` derives a normalised split from probed usable capacity and feeds admission; `--assume-free-bytes` gives deterministic rejection (`admission rejected`, exit 5, and auto-placement rejection, exit 2) |
 | Phase III-D network latency lab | HOST-VERIFIED | `link-probe` reports nearest-rank p50/p90/p99; `--impair-latency-ms/-jitter-ms/-bandwidth-bps` run inside the relay; F32 fixture TTFT 26.90 ms clean vs 4848.39 ms at 100 ms delay |
@@ -292,11 +296,43 @@ stretch items and phone readiness were not attempted in this batch.
 - **Failure paths.** Killing a spawned worker mid-session exited the session
   non-zero with a worker diagnostic, and a second session then reused the same
   ports, proving no executor or worker survived.
-- **Documented limitations.** There is no multi-turn prefix/KV reuse: clearing
-  KV per request is deliberate independence, and caching a conversation prefix
-  remains future work. The protocol is framing, not authentication; the RPC
-  data plane is unchanged. One-shot stdout keeps its trailing newline while the
-  resident report carries model bytes only.
+- **Documented limitations.** There is no multi-turn prefix/KV reuse in this
+  batch: clearing KV per request is deliberate independence, and caching a
+  conversation prefix remains future work here; Batch H below implements it.
+  The protocol is framing, not authentication; the RPC data plane is unchanged.
+  One-shot stdout keeps its trailing newline while the resident report carries
+  model bytes only.
+
+## Phase III Batch H: resident prefix reuse (2026-12-05)
+
+Workstream A2 completes the resident runtime's opt-in sequence reuse; the
+Workstreams B-E features from the previous batch are unchanged.
+
+- **Native.** `--reuse-prefix` keeps the token IDs actually decoded into
+  sequence 0 and plans each request with `native/prefix-reuse.h`
+  (`plan_prefix_reuse`): longest common token-ID prefix, replay of the final
+  prompt token on a full match, `llama_memory_seq_rm(mem, 0, from, -1)` for the
+  stale suffix, and clear-and-full-prefill when removal fails. Protocol v2
+  reports `pin`, `reuse`, `matched_prefix`, `reused_prefix`, `evaluated_prompt`,
+  `prefill_us` and `reuse_reason`; the one-shot metric schema 3 adds
+  `prompt_eval_us`. Encoder-decoder models fall back to the independent path.
+- **Rust.** `ResidentSession` rejects protocol 1, validates READY identity and
+  reuse negotiation, and enforces `reused + evaluated == prompt_tokens`,
+  `reused <= matched <= prompt_tokens` and bounded fixed reason tokens.
+  `--reuse-fault-rollback` is a lab seam for the fallback path.
+- **CLI.** `resident --reuse-prefix`; report schema 2 adds a reuse block,
+  per-request token accounting, prefill time and model/context load counts.
+- **Evidence.** Fixture F32 (2 trials): 273 prompt tokens, 138 reused, 135
+  evaluated; 1,636/2,730 benchmark prompt tokens reused; eligible prefill
+  16.50 -> 8.17 ms median (2 trials). TinyStories 15M F32 (5 trials, ctx 512,
+  2 workers):
+  640/1,070 prompt tokens reused, eligible prefill 11.00 -> 4.75 ms median,
+  TTFT 17.73 -> 8.40 ms, relay tx 464,570 -> 259,086 B on the first eligible
+  request; unrelated control 5.28 -> 4.66 ms (no gain claimed).
+- **Limits.** No disk KV, cross-session or cross-model reuse and no speculative
+  decoding. Freeing a long suffix can leave a fragmented cache, so a later
+  unrelated long prompt can prefill slower than in a fresh context; reuse is
+  opt-in and measured, not a default. No phone measurement exists.
 
 ## Verified findings
 
@@ -368,6 +404,9 @@ executor, but remote pin identity is not cryptographically proven. The probe is
 unauthenticated and does not make the data plane safe.
 - Session IDs correlate evidence from one controller invocation; they are not
   secrets, signatures or peer authentication.
+- Prefix reuse is opt-in and decoder-only: short prompts gain little, a cache
+  fragmented by a rollback can make a later unrelated prefill slower, and there
+  is no disk or cross-session KV persistence.
 - The synthetic fixtures are not language models; their output is arbitrary bytes.
 - The Android package was rebuilt locally and ELF-inspected; it has not been
   run on a phone.

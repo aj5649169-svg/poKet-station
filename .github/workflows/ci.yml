@@ -104,6 +104,14 @@ jobs:
       - name: Run real F16/F32 two/three-worker and repeated-run tests
         run: ./scripts/test-distributed.sh
 
+      - name: Run resident and prefix-reuse regression tests
+        # Bounded and offline: one resident lifecycle test and the prefix
+        # correctness gate with a two-trial benchmark. Large real-model
+        # downloads stay in scripts/test-real-model.sh and are not gated here.
+        run: |
+          ./scripts/test-resident.sh
+          TRIALS=2 ./scripts/test-prefix-reuse.sh
+
       - name: Show evidence
         if: always()
         run: |
@@ -118,6 +126,7 @@ jobs:
           if-no-files-found: warn
           path: |
             target/evidence/*.json
+            target/evidence/**/*.json
             target/evidence/unreachable-worker.log
             native/build/backend-manifest.json
 

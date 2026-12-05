@@ -162,7 +162,7 @@ pocketstation run        --model FILE --prompt TEXT (--worker HOST:PORT ... | --
                          [--cache-dir DIR [--cache-max-bytes SIZE]] [--session-dir DIR]
                          [--skip-admission] [--measure-network]
 pocketstation resident   --model FILE (--prompt TEXT ... | stdin lines) (--worker ... | --spawn-workers N)
-                         [--max-turns N] [--cache-dir DIR] [--session-dir DIR]
+                         [--max-turns N] [--reuse-prefix] [--cache-dir DIR] [--session-dir DIR]
                          [--skip-admission] [--measure-network] [--json]
 pocketstation benchmark  --model FILE --prompt TEXT --spawn-workers N [--runs N]
 pocketstation cache      status|clear|prune --dir DIR [--max-bytes SIZE] [--json]
@@ -193,6 +193,23 @@ bounded output; weights are not transferred again. Requests are therefore
 independent, not a shared conversation: a repeated prompt reproduces identical
 bytes even after an intervening different prompt. One model load is reported
 once, and the session journal records `mode: resident`.
+
+`resident --reuse-prefix` opts in to token-prefix KV reuse. Every request still
+carries its full prompt; the caller owns conversation construction. The
+executor tokenizes that prompt with the same pinned tokenizer, compares token
+IDs against the sequence it actually evaluated, removes only the stale suffix
+through `llama_memory_seq_rm`, and prefills the remainder. An exact repeat
+removes the final prompt token and evaluates it again, because the previous
+reply's logits belong to the last sampled token, not to the final prompt token.
+Each `OK` frame reports `matched_prefix`, `reused_prefix`, `evaluated_prompt`,
+`prefill_us` and a fixed `reuse_reason` (`cold_start`, `partial_hit`,
+`full_hit_replay`, `no_prefix`, `rollback_failed`, `encoder_decoder`,
+`independent`). A failed rollback clears the cache and re-evaluates the whole
+prompt. Encoder-decoder models are refused at the reuse layer and served
+independently. There is no disk KV persistence, no cross-session state and no
+sampler change; reports keep hashes and counts, never prompt text.
+`scripts/test-prefix-reuse.sh` covers seven request shapes, the forced-fallback
+seam, context bounds, worker loss and a three-path benchmark.
 
 `run` accepts `--auto-plan` (derive the split from probed capacity) and the
 lab flags `--impair-latency-ms`, `--impair-jitter-ms` and `--impair-bandwidth-bps`,

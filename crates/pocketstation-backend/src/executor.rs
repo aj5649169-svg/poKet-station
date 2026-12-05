@@ -64,6 +64,9 @@ pub struct ExecutorMetric {
     pub backend_pin: String,
     pub ttft_us: u64,
     pub total_us: u64,
+    /// Prompt evaluation wall time. Schema 2 metrics do not report it.
+    #[serde(default)]
+    pub prompt_eval_us: Option<u64>,
     pub prompt_tokens: u32,
     pub output_tokens: u32,
     pub ctx: u32,

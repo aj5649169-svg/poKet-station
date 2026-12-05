@@ -547,7 +547,8 @@ host-key assertions) and the Android ARM64 cross-build.
 
 - No CI run exists for this batch yet; the local results above are
   HOST-VERIFIED only.
-- Multi-turn prefix reuse and KV reuse across requests: not implemented.
+- Multi-turn prefix reuse and KV reuse across requests: not implemented in
+  this batch; implemented later in "Workstream A2" below.
 - Physical phones, a successful SSH tunnel and Android runtime: still NOT RUN.
 - Workstreams B (authenticated remote worker evidence), C (auto-placement from
   probed capacity), D (latency/jitter lab) and E (live hard quota) are not
@@ -611,3 +612,81 @@ while inference runs plus one final pass.
   tunnel: NOT RUN. All measurements above are host loopback results.
 - The live quota is best effort: a cache file written between passes can exceed
   the bound briefly, and upstream has no write-side quota.
+
+## Phase III Workstream A2: resident prefix reuse (2026-12-05)
+
+### What was implemented
+
+- Native `--reuse-prefix` in `native/pocketstation-exec.cpp` plus the pure
+  planner in `native/prefix-reuse.h`: longest common token-ID prefix, replay of
+  the final prompt token on a full match, suffix removal through
+  `llama_memory_seq_rm`, clear-and-full-prefill when removal fails, and
+  `--reuse-fault-rollback` as a testing seam. Encoder-decoder models take the
+  independent path with `reuse_fallback=encoder_decoder`.
+- Resident line protocol v2, deliberately incompatible with v1: `READY` carries
+  `pin` and `reuse`, and `OK` carries `prefill_us`, `matched_prefix`,
+  `reused_prefix`, `evaluated_prompt` and `reuse_reason`. The one-shot metric is
+  schema 3 with `prompt_eval_us`; schema 2 remains readable.
+- Rust `ResidentSession` rejects other protocol versions and enforces the
+  bookkeeping invariants; the CLI adds `resident --reuse-prefix` and report
+  schema 2 with per-request reuse metrics and a session reuse block.
+- `--reuse-fault-rollback` is not a feature: it forces the fallback so the
+  recovery path is tested deterministically.
+
+### Unit and regression evidence
+
+| Check | Result |
+|---|---|
+| `native/tests/prefix_reuse_test.cpp` | PASS: 11 planner cases (empty history, exact repeat, single token, extension, shorter prompt, divergence, unrelated prompt, cleared history) |
+| Resident protocol tests | PASS: READY v2 identity/negotiation; version 1, malformed fields, unknown fields and free-text reasons rejected; token accounting invariants enforced |
+| `cargo test --workspace --locked` | PASS: 101 tests (57 backend, 12 CLI, 32 core) |
+| Clippy / fmt / release build | PASS (`-D warnings`) |
+| `scripts/test-resident.sh` | PASS: protocol 2, three independent requests, one load window, one-shot parity, worker-loss exit 6, port reuse |
+| `scripts/test-prefix-reuse.sh` (F32 fixture, 2 trials) | PASS: 273 prompt tokens, 138 reused, 135 evaluated; exact repeat 25/26 reused; extensions reuse the previous prompt; strict prefix replays one token; forced rollback re-evaluates the full prompt with identical output; context bounds exit 6; worker loss exit 6 |
+| `scripts/test-prefix-reuse.sh` (TinyStories 15M F32, 5 trials) | PASS: same request shapes; 48 correctness prompt tokens, 24 reused, 24 evaluated |
+| `scripts/test-distributed.sh` | PASS (unchanged gates) |
+| `scripts/test-real-model.sh` | PASS: 2/3/4 workers, deterministic output, 3x benchmark, mid-decode disconnect exit 6 |
+
+### Recorded benchmark
+
+Command: `MODEL=$PWD/.tools/models/stories15M.gguf TRIALS=5 ./scripts/test-prefix-reuse.sh`.
+Model: `stories15M.gguf`, SHA-256 `61b50d45…`, 98,357,920 bytes, Llama
+architecture, context 512, 2 threads, two spawned RPC workers, 8 generated
+tokens, greedy. Host `multiprocess_host`; timings are process wall time, not
+phone performance.
+
+| Path | Requests | Median prefill | Median TTFT | Median total | Reused tokens | Evaluated tokens |
+|---|---|---|---|---|---|---|
+| Cold one-shot | 20 | 13.49 ms | 22.68 ms | 60.96 ms | 0 | 1,070 |
+| Resident, per-request reset | 20 | 11.00 ms | 17.73 ms | 57.50 ms | 0 | 1,070 |
+| Resident, prefix reuse | 20 | 5.13 ms | 8.40 ms | 52.36 ms | 640 | 430 |
+
+Eligible requests (prompts 1-2, which extend the transcript): prefill median
+11.00 ms with reset vs 4.75 ms with reuse. Unrelated control (prompt 3): 5.28 ms
+vs 4.66 ms, i.e. no gain claimed. Prefill spread: reuse 4.31-16.81 ms, reset
+4.79-17.75 ms. Relay payload from a separate `--measure-network` pass per
+request: reset `[447,764, 464,570, 491,514, 286,066]` B, reuse
+`[447,728, 259,086, 269,190, 282,662]` B (44% fewer bytes on the first
+extension, 45% on the second, no meaningful change on the control).
+
+Every path produced identical output bytes for the same prompt (the one-shot
+report's trailing newline removed first). Success is the token accounting
+above; the latency numbers are host observations, not a target.
+
+### Not verified
+
+- CI for this batch is reported in the handover: the evidence above is
+  HOST-VERIFIED until the run passes on the pushed SHA.
+- The fixture's byte-fallback vocabulary collapses unknown bytes onto one token,
+  so text-unrelated prompts can still share token IDs there; the integration
+  test asserts only that reuse never exceeds the compared history, and the real
+  model is the semantic control.
+- EOG was not reproduced on either model in this batch, so that branch is
+  covered by the shared decode loop rather than by a dedicated case.
+- The encoder-decoder fallback is implemented but not exercised: no such GGUF
+  is available offline. The controller-side rejection of a malformed
+  `reuse_fallback` negotiation is unit-tested.
+- No physical phone, Wi-Fi, SSH tunnel or Android runtime: NOT RUN.
+- Reuse is not free: freeing a long KV suffix can leave a fragmented cache, and
+  a subsequently unrelated long prompt can prefill slower than in a fresh
+  context. It is opt-in and measured, not a default.

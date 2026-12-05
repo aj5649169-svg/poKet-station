@@ -268,6 +268,15 @@ its stdin. The protocol is a local framing boundary, not a security control:
 - The controller is the only intended writer. Frames are length-bounded
   (4 MiB line, 1 MiB decoded prompt, 4096 tokens) and a malformed frame is
   answered with `ERR` and counted; 32 malformed frames end the process.
+  Protocol version 2 added backend identity and the prefix-reuse negotiation;
+  a peer that reports version 1 is rejected before any request is served.
+- Opt-in prefix reuse keeps the token IDs the executor evaluated in memory for
+  the session's lifetime. They leave with the process and are never written to
+  disk, sent to a worker or logged; `RESET`, failures and session teardown
+  clear the history together with the KV cache. The controller validates the
+  reported accounting (`reused + evaluated == prompt_tokens`,
+  `reused <= matched <= prompt_tokens`) and a fixed reason token, so a buggy or
+  hostile executor cannot report arbitrary text or impossible savings.
 - Base64 is transport encoding, not authentication; it provides no integrity or
   secrecy guarantee.
 - Request IDs are random 128-bit values echoed back so a reply cannot be
@@ -276,8 +285,8 @@ its stdin. The protocol is a local framing boundary, not a security control:
   inherits no credentials. Its only inputs are the pinned backend paths, the
   model path and the framed commands.
 - Cancellation, worker loss, a stale frame or a timeout kills the executor
-  rather than returning partial output; the next request always comes from a
-  freshly loaded process.
+  rather than returning partial output; a new session always loads a new
+  process.
 - The RPC data plane used by resident sessions is the same unauthenticated,
   unencrypted channel described above; resident mode does not change its trust
   model.

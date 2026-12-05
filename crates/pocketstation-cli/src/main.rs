@@ -299,6 +299,14 @@ struct ResidentArgs {
     /// Maximum number of requests served in the session.
     #[arg(long, default_value_t = 8)]
     max_turns: usize,
+    /// Opt in to token-prefix KV reuse. Every request still supplies its full
+    /// prompt; the executor skips a token-ID prefix it already evaluated.
+    #[arg(long)]
+    reuse_prefix: bool,
+    /// Lab seam: force the native prefix rollback to fail so the documented
+    /// fallback path is exercised (requires --reuse-prefix).
+    #[arg(long)]
+    reuse_fault_rollback: bool,
     #[arg(long, default_value_t = 2)]
     threads: u32,
     /// Existing worker endpoints as HOST:PORT (repeatable).

@@ -62,6 +62,8 @@ pub struct MetricReport {
     pub ttft_ms: f64,
     pub total_ms: f64,
     pub decode_ms: f64,
+    /// Prompt evaluation wall time; `None` when the executor did not report it.
+    pub prefill_ms: Option<f64>,
     pub prompt_tokens: u32,
     pub output_tokens: u32,
     pub decode_tokens_per_second: f64,
@@ -87,6 +89,7 @@ impl MetricReport {
             ttft_ms: metric.ttft_us as f64 / 1000.0,
             total_ms: metric.total_us as f64 / 1000.0,
             decode_ms: decode_us as f64 / 1000.0,
+            prefill_ms: metric.prompt_eval_us.map(|us| us as f64 / 1000.0),
             prompt_tokens: metric.prompt_tokens,
             output_tokens: metric.output_tokens,
             decode_tokens_per_second,
@@ -232,6 +235,12 @@ pub struct RunReport {
 pub struct ResidentLoadReport {
     /// Line protocol version negotiated in READY.
     pub protocol: u32,
+    pub backend: String,
+    /// Pinned backend revision the executor was built against.
+    pub backend_pin: String,
+    /// One native Engine per executor process; READY proves a single load.
+    pub model_loads: u32,
+    pub context_loads: u32,
     /// Model bytes the executor reports loading once for the whole session.
     pub model_bytes: u64,
     pub params: u64,
@@ -252,12 +261,37 @@ pub struct ResidentRequestReport {
     pub output_escaped: String,
     pub prompt_tokens: u32,
     pub output_tokens: u32,
+    /// Longest common token-ID prefix found against the evaluated history.
+    pub matched_prefix_tokens: u32,
+    /// Prompt tokens kept from KV memory instead of being submitted again.
+    pub reused_prefix_tokens: u32,
+    /// Prompt tokens submitted to the backend for this request.
+    pub evaluated_prompt_tokens: u32,
+    /// Fixed executor identifier: independent, cold_start, partial_hit,
+    /// full_hit_replay, no_prefix, rollback_failed or encoder_decoder.
+    pub reuse_reason: String,
+    /// Wall time of the prompt evaluation call, separate from TTFT.
+    pub prefill_ms: f64,
     pub ttft_ms: f64,
     pub total_ms: f64,
     pub decode_tokens_per_second: f64,
     /// Relay payload per worker for this request only.
     pub worker_tx_bytes: Vec<u64>,
     pub worker_rx_bytes: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResidentReuseReport {
+    /// `--reuse-prefix` was requested for this session.
+    pub requested: bool,
+    /// READY negotiated the reuse path.
+    pub active: bool,
+    /// Why reuse is not active although it was requested.
+    pub fallback_reason: Option<String>,
+    pub prompt_tokens: u64,
+    pub matched_prefix_tokens: u64,
+    pub reused_prefix_tokens: u64,
+    pub evaluated_prompt_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -274,6 +308,8 @@ pub struct ResidentReport {
     pub admission: AdmissionReport,
     /// Evidence that the model and context were created once for the session.
     pub resident: ResidentLoadReport,
+    /// Token-prefix reuse negotiation and per-session totals.
+    pub reuse: ResidentReuseReport,
     pub workers: Vec<WorkerReport>,
     pub requests: Vec<ResidentRequestReport>,
     pub verification: VerificationReport,
@@ -305,6 +341,7 @@ mod tests {
             backend_pin: "test".to_owned(),
             ttft_us,
             total_us,
+            prompt_eval_us: Some(7_000),
             prompt_tokens: 4,
             output_tokens,
             ctx: 64,
@@ -326,5 +363,13 @@ mod tests {
     fn decode_rate_is_zero_for_a_single_token() {
         let report = MetricReport::new(&metric(10_000, 10_000, 1));
         assert_eq!(report.decode_tokens_per_second, 0.0);
+    }
+
+    #[test]
+    fn prefill_is_reported_only_when_the_executor_measured_it() {
+        let mut metric = metric(10_000, 30_000, 5);
+        assert_eq!(MetricReport::new(&metric).prefill_ms, Some(7.0));
+        metric.prompt_eval_us = None;
+        assert_eq!(MetricReport::new(&metric).prefill_ms, None);
     }
 }
