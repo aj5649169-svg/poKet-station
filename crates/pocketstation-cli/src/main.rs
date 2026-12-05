@@ -48,6 +48,8 @@ enum Command {
     Run(RunArgs),
     /// Serve several independent requests from one resident executor process.
     Resident(ResidentArgs),
+    /// Probe a remote worker through a pinned, strict SSH tunnel.
+    Remote(RemoteArgs),
     /// Repeat a distributed run and report median timings.
     Benchmark(BenchmarkArgs),
     /// Inspect, prune or clear the pinned RPC server's tensor cache.
@@ -311,6 +313,26 @@ struct ResidentArgs {
 }
 
 #[derive(Debug, clap::Args)]
+struct RemoteArgs {
+    /// SSH target as USER@HOST[:PORT]. Never passed through a shell.
+    #[arg(long)]
+    ssh: String,
+    /// Required pinned SHA-256 host-key fingerprint. Without it the probe is refused.
+    #[arg(long)]
+    ssh_host_key: Option<String>,
+    /// The only known_hosts file trusted for this target.
+    #[arg(long)]
+    known_hosts: PathBuf,
+    #[arg(long)]
+    identity: Option<PathBuf>,
+    /// Worker-loopback RPC port on the remote host.
+    #[arg(long, default_value_t = 50052)]
+    remote_port: u16,
+    #[arg(long, default_value_t = 5000)]
+    timeout_ms: u64,
+}
+
+#[derive(Debug, clap::Args)]
 struct BenchmarkArgs {
     #[arg(long)]
     model: PathBuf,
@@ -376,6 +398,7 @@ fn main() -> ExitCode {
         Command::Baseline(args) => commands::baseline(&options, args),
         Command::Run(args) => commands::run(&options, args),
         Command::Resident(args) => commands::resident(&options, args),
+        Command::Remote(args) => commands::remote(&options, args),
         Command::Benchmark(args) => commands::benchmark(&options, args),
         Command::Cache(args) => commands::cache(&options, args),
         Command::Sessions(args) => commands::sessions(&options, args),

@@ -12,6 +12,7 @@ use pocketstation_backend::journal::{
     clean_incomplete_cache, snapshot_cache, SessionJournal, SessionRecord, JOURNAL_SCHEMA,
     STATUS_COMPLETED, STATUS_STARTED,
 };
+use pocketstation_backend::remote::probe_over_tunnel;
 use pocketstation_backend::resident::{ResidentConfig, ResidentSession};
 use pocketstation_backend::{
     escape_bytes, hostinfo, new_session_id, probe_rpc, run_inference, sha256_file, BackendError,
@@ -32,8 +33,8 @@ use crate::report::{
     ResidentRequestReport, RunReport, VerificationReport, WorkerNetworkReport, WorkerReport,
 };
 use crate::{
-    BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, PlanArgs, ResidentArgs,
-    RunArgs, SessionsAction, SessionsArgs, StatusArgs, TunnelArgs, WorkerArgs,
+    BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, PlanArgs, RemoteArgs,
+    ResidentArgs, RunArgs, SessionsAction, SessionsArgs, StatusArgs, TunnelArgs, WorkerArgs,
 };
 
 pub struct CliOptions {
@@ -2162,6 +2163,86 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
         );
     }
     println!("verification: {}", report.verification.status);
+    Ok(())
+}
+
+
+/// Probe a remote worker through a pinned SSH tunnel.
+///
+/// The RPC channel has no authentication. The probe is therefore refused
+/// unless SSH verified a caller-supplied SHA-256 host key against a
+/// caller-supplied known_hosts file with strict checking, and the refusal
+/// happens before any connection attempt.
+pub fn remote(options: &CliOptions, args: RemoteArgs) -> Result<(), CommandError> {
+    let Some(pin) = args.ssh_host_key.as_deref() else {
+        return Err(CommandError::usage(
+            "refusing an unauthenticated remote probe: pass --ssh-host-key SHA256:<fingerprint> \
+             for the worker host",
+        ));
+    };
+    validate_fingerprint(pin).map_err(|error| CommandError::usage(error.to_string()))?;
+    let target =
+        SshTarget::parse(&args.ssh).map_err(|error| CommandError::usage(error.to_string()))?;
+    let mut tunnel_options = TunnelOptions::new(args.known_hosts.clone(), pin);
+    tunnel_options.identity_file = args.identity.clone();
+    tunnel_options.remote_port = args.remote_port;
+    tunnel_options.connect_timeout =
+        Duration::from_millis(args.timeout_ms.clamp(1_000, 30_000));
+
+    let mut tunnel =
+        SshTunnel::start(&target, &tunnel_options, &options.cancelled).map_err(map_tunnel)?;
+    let local_text = tunnel.local_endpoint();
+    let local = match Endpoint::parse(&local_text) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            tunnel.stop();
+            return Err(CommandError::evidence(format!(
+                "tunnel reported an unusable local endpoint {local_text:?}: {error}"
+            )));
+        }
+    };
+    let transport = tunnel.evidence().clone();
+    let probe = probe_over_tunnel(
+        &local,
+        &transport,
+        Duration::from_millis(args.timeout_ms.clamp(100, 30_000)),
+    );
+    tunnel.stop();
+    let probe = match probe {
+        Ok(probe) => probe,
+        Err(error) => return Err(CommandError::evidence(error.to_string())),
+    };
+
+    if options.json {
+        let payload = serde_json::json!({
+            "schema": 1,
+            "transport": transport,
+            "probe": probe,
+            "effective_placement_checked": false,
+            "inference_checked": false,
+            "note": "SSH authenticated the pinned host key and encrypted the transport; the RPC protocol itself is unauthenticated and this probe does not prove inference capability"
+        });
+        let encoded = serde_json::to_string_pretty(&payload)
+            .map_err(|error| CommandError::runtime(format!("failed to encode report: {error}")))?;
+        println!("{encoded}");
+        return Ok(());
+    }
+    println!(
+        "remote {} via {} ({})",
+        transport.ssh_target, transport.ssh_destination, transport.host_key_fingerprint
+    );
+    println!(
+        "transport: pinned host key, strict checking; local {} -> remote {}",
+        transport.local_endpoint, transport.remote_endpoint
+    );
+    println!(
+        "RPC: protocol {} devices={} through {}",
+        probe.protocol_version.as_deref().unwrap_or("?"),
+        probe.devices,
+        probe.local_endpoint
+    );
+    println!("evidence: {}", probe.evidence_class);
+    println!("note: the RPC protocol is unauthenticated; this probe does not prove inference");
     Ok(())
 }
 
