@@ -18,8 +18,11 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
   passed on documentation head `6f82cf4`.
 - Phase III base: `6f82cf47f0634a5cd40a3c0b0f7a66fcf4b45a88`.
 - Phase III code checkpoint: `6edfc2345012888ed8ca152d81b60d4439b6b1dc`.
-- Phase III cache code checkpoint: `e7b3cb6` (cache argv/env fix, bounded
-  inspector/pruner); CI result recorded below once available.
+- Phase III cache checkpoint: `109dc94` (cache argv/env fix, bounded
+  inspector/pruner, cold/warm evidence).
+- Phase III cache CI: run
+  [#12](https://github.com/aj5649169-svg/poKet-station/actions/runs/47522007799),
+  all three jobs passed on `109dc94`.
 - Phase III CI: run
   [#9](https://github.com/aj5649169-svg/poKet-station/actions/runs/47289762239),
   all three jobs passed on `6edfc23`. Run
@@ -46,7 +49,7 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 | P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
 | Phase III-A network observability | CI-VERIFIED | 2/3/4 workers F16/F32, exact per-worker tx/rx and phase deltas; direct/instrumented overhead measured; run #9 green |
-| Phase III-A cache correction | HOST-VERIFIED, CI PENDING | `-c` Boolean + `LLAMA_CACHE`; cold/warm 36,864,000-byte hit avoided 36.9 MB; bounded inspector/pruner; 60 tests and full integration pass |
+| Phase III-A cache correction | HOST-VERIFIED, CI-VERIFIED | `-c` Boolean + `LLAMA_CACHE`; cold/warm 36,864,000-byte hit avoided 36.9 MB; bounded inspector/pruner; 60 tests and full integration pass; run #12 green |
 | Phase III-B tensor-aware planning | HOST-VERIFIED, CI-VERIFIED | Exact block/input/output accounting and controller-input rejection; 51 unit tests; run #9 green |
 | Phase III-C capability/session identity | CI-VERIFIED | Read-only HELLO + device-memory probe, protocol rejection, bounded responses, real status and session correlation in integration; run #11 green on `cf8d86a` |
 | Phase III-F real-model integration | HOST-VERIFIED | Public TinyStories 15M Q4_0 GGUF, output identical on 1/2/3/4 workers, 2/3/4 measured traffic, 3x benchmark and real mid-decode disconnect failure; CI optional/download script |

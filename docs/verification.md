@@ -351,8 +351,12 @@ core. `cargo clippy --workspace --all-targets --locked -- -D warnings` and
 2/3/4 workers, repeated network runs, capability/session assertions, cache
 argv/env and preflight checks, and all failure paths. `scripts/test-real-model.sh`
 passed the 2/3/4-worker real-model run, 3x benchmark and mid-decode disconnect
-failure. The Android package was not rebuilt for these Rust-only cache changes;
-the last package hash remains that recorded in the ledger.
+failure. CI run
+[#12](https://github.com/aj5649169-svg/poKet-station/actions/runs/47522007799)
+passed all three jobs on `109dc94`: Rust format/lint/tests, Android ARM64
+cross-build/ELF inspection, and the real-host distributed suite. The local
+Android package was not rebuilt for these Rust-only cache changes; the last
+package hash remains that recorded in the ledger.
 
 ### Security verification
 
