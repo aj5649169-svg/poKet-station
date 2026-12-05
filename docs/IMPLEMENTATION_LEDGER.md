@@ -182,10 +182,11 @@ connect. These are capability observations, not inference or phone results.
     upstream appends `/rpc`. The old `command.arg("-c").arg(cache)` made the
     path a positional argument and startup failed.
 22b. `worker` now validates the cache root (creates parents, rejects a regular
-    file, performs a create/remove write probe) and emits exactly `-c` plus
-    `LLAMA_CACHE=DIR`. `--cache-dir` is documented as a root, not the final
-    directory. Unit tests assert argv, environment, no positional path and
-    rejection of a regular file.
+    file, performs a create/remove write probe), requires it to be private
+    (creates new roots `0700`; rejects group/other access), and emits exactly
+    `-c` plus `LLAMA_CACHE=DIR`. `--cache-dir` is documented as a root, not the
+    final directory. Unit tests assert argv, environment, no positional path,
+    private mode and rejection of a regular file.
 22c. Added `pocketstation cache status|clear|prune`. The backend cache module
     only recognizes regular files named by exactly 16 hexadecimal digits,
     never follows symlinks and leaves other entries alone. `prune` removes

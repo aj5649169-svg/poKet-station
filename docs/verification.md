@@ -248,12 +248,13 @@ the root from `LLAMA_CACHE` (line 141) and appends `rpc` (lines 224-235).
 `build_worker_command` now emits exactly `-c` with no value and sets
 `LLAMA_CACHE=DIR`. `--cache-dir` is documented as a root, not the final
 `rpc` directory. The command validates the path: it creates missing parents,
-rejects a regular file and performs a create/remove write probe, returning a
-usage error with the failing path. Unit tests assert the exact argv, the
-environment value, the absence of the path in argv and the rejection of a
-regular file.
+rejects a regular file, performs a create/remove write probe and keeps model
+weights private. A newly created root gets mode `0700`; an existing root with
+group/other permission bits is rejected with a `chmod 700` instruction. Unit
+tests assert the exact argv, the environment value, the absence of the path in
+argv, the private mode and the rejection of a regular file.
 
-`test-distributed.sh` starts a real `pocketstation worker` with
+`test-distributed.sh` starts a real `pocketstation worker` with a `0700`
 `--cache-dir target/evidence/cache-root --cache-max-bytes 1KiB`. It seeds a
 4 KiB recognized cache file and a `notes.txt` file, then asserts from
 `/proc/<pid>/environ` that `LLAMA_CACHE` is set, from `/proc/<pid>/cmdline`

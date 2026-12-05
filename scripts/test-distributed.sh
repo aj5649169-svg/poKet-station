@@ -171,6 +171,7 @@ STATUS_PORT=59995
 CACHE_ROOT="${EVIDENCE}/cache-root"
 rm -rf "${CACHE_ROOT}"
 mkdir -p "${CACHE_ROOT}/rpc"
+chmod 700 "${CACHE_ROOT}"
 dd if=/dev/zero of="${CACHE_ROOT}/rpc/0123456789abcdef" bs=1024 count=4 status=none
 printf 'keep' > "${CACHE_ROOT}/rpc/notes.txt"
 "${BIN}" worker --bind 127.0.0.1 --port "${STATUS_PORT}" --threads 1 \

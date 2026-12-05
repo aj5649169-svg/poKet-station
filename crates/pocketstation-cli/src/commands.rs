@@ -257,6 +257,7 @@ fn prepare_cache_root(path: &Path) -> Result<PathBuf, CommandError> {
     if path.as_os_str().is_empty() {
         return Err(CommandError::usage("cache directory is empty"));
     }
+    let existed = path.exists();
     std::fs::create_dir_all(path).map_err(|error| {
         CommandError::usage(format!(
             "cannot create cache directory {}: {error}",
@@ -268,6 +269,35 @@ fn prepare_cache_root(path: &Path) -> Result<PathBuf, CommandError> {
             "cache path {} is not a directory",
             path.display()
         )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !existed {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
+                |error| {
+                    CommandError::usage(format!(
+                        "cannot make cache directory {} private: {error}",
+                        path.display()
+                    ))
+                },
+            )?;
+        }
+        let mode = std::fs::metadata(path)
+            .map_err(|error| {
+                CommandError::usage(format!(
+                    "cannot inspect cache directory {}: {error}",
+                    path.display()
+                ))
+            })?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(CommandError::usage(format!(
+                "cache directory {} is accessible by group/others; chmod 700 it or choose a private path",
+                path.display()
+            )));
+        }
     }
     let probe = path.join(format!(
         ".pocketstation-write-test-{}-{}",
@@ -1262,6 +1292,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let prepared = prepare_cache_root(&root).expect("cache root");
         assert!(root.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "cache root must be private");
+        }
         let command = build_worker_command(
             Path::new("/tmp/ggml-rpc-server"),
             &"127.0.0.1".parse().unwrap(),

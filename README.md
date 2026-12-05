@@ -185,9 +185,10 @@ authentication credential.
 `worker --cache-dir DIR` opts into the pinned RPC server's local tensor cache.
 The path is a **root**, not the final directory: the server stores eligible
 weights in `DIR/rpc`, selected upstream by a 10 MiB size threshold and a 64-bit
-FNV tensor hash. `--cache-max-bytes SIZE` prunes the oldest recognized files
-before the worker starts. This is a preflight bound, not a live quota, because
-upstream writes while inference is running.
+FNV tensor hash. A new root is created with mode `0700`; an existing root that
+is accessible by group or others is rejected. `--cache-max-bytes SIZE` prunes
+the oldest recognized files before the worker starts. This is a preflight
+bound, not a live quota, because upstream writes while inference is running.
 
 Upstream cache files have no authenticated checksum, no atomic temp-write/rename
 and no eviction. An interrupted write can therefore leave a partial file, and
