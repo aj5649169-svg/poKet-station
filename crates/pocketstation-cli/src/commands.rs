@@ -2,27 +2,35 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pocketstation_backend::cache::{clear_cache, inspect_cache, prune_cache};
+use pocketstation_backend::journal::{
+    clean_incomplete_cache, snapshot_cache, SessionJournal, SessionRecord, JOURNAL_SCHEMA,
+    STATUS_COMPLETED, STATUS_STARTED,
+};
 use pocketstation_backend::{
     escape_bytes, hostinfo, new_session_id, probe_rpc, run_inference, sha256_file, BackendError,
     BackendPaths, ExecutorMetric, InferenceRequest, PhaseRecord, RpcCapabilities, RpcProbeError,
     RpcProxySet, RpcSetup, WorkerSet, EXPECTED_LLAMA_PIN,
+};
+use pocketstation_backend::{
+    validate_fingerprint, SshTarget, SshTunnel, TunnelError, TunnelOptions, WorkerCache,
 };
 use pocketstation_core::plan::{plan as build_plan, MAX_WORKERS};
 use pocketstation_core::{Endpoint, GgufModel, ModelSummary, NodeBudget, PlanConfig, PlanInput};
 use sha2::{Digest, Sha256};
 
 use crate::report::{
-    BenchmarkReport, MetricReport, ModelReport, NetworkPhaseReport, OutputReport, PromptReport,
-    RunReport, VerificationReport, WorkerNetworkReport, WorkerReport,
+    AdmissionReport, AdmissionWorkerReport, BenchmarkReport, MetricReport, ModelReport,
+    NetworkPhaseReport, OutputReport, PromptReport, RunReport, VerificationReport,
+    WorkerNetworkReport, WorkerReport,
 };
 use crate::{
     BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, PlanArgs, RunArgs,
-    StatusArgs, WorkerArgs,
+    SessionsAction, SessionsArgs, StatusArgs, TunnelArgs, WorkerArgs,
 };
 
 pub struct CliOptions {
@@ -455,6 +463,265 @@ pub fn status(options: &CliOptions, args: StatusArgs) -> Result<(), CommandError
     }
 }
 
+fn map_tunnel(error: TunnelError) -> CommandError {
+    let invalid_input = matches!(
+        error,
+        TunnelError::InvalidTarget { .. }
+            | TunnelError::InvalidFingerprint(_)
+            | TunnelError::KnownHostsMissing { .. }
+            | TunnelError::KnownHostsNotFile { .. }
+            | TunnelError::KnownHostsPermissions { .. }
+            | TunnelError::KnownHostsOwner { .. }
+            | TunnelError::KnownHostsEmpty { .. }
+            | TunnelError::IdentityMissing { .. }
+            | TunnelError::IdentityNotFile { .. }
+            | TunnelError::IdentityPermissions { .. }
+    );
+    let message = error.to_string();
+    if invalid_input {
+        CommandError::usage(message)
+    } else {
+        CommandError::runtime(message)
+    }
+}
+
+fn unix_seconds() -> u64 {
+    pocketstation_backend::journal::unix_seconds_now()
+}
+
+fn map_journal(error: pocketstation_backend::journal::JournalError) -> CommandError {
+    use pocketstation_backend::journal::JournalError;
+    let invalid = matches!(
+        error,
+        JournalError::InvalidId(_)
+            | JournalError::NotFound { .. }
+            | JournalError::Completed(_)
+            | JournalError::Permissions { .. }
+            | JournalError::NotADirectory(_)
+    );
+    let message = error.to_string();
+    if invalid {
+        CommandError::usage(message)
+    } else {
+        CommandError::runtime(message)
+    }
+}
+
+fn short_hash(hash: &str) -> &str {
+    &hash[..hash.len().min(12)]
+}
+
+/// Inspect the persistent run journal and remove cache files left by an
+/// interrupted session before that cache is reused.
+pub fn sessions(options: &CliOptions, args: SessionsArgs) -> Result<(), CommandError> {
+    match args.action {
+        SessionsAction::List { dir } => {
+            let journal = SessionJournal::open(&dir).map_err(map_journal)?;
+            let records = journal.records().map_err(map_journal)?;
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&records)
+                        .map_err(|error| CommandError::runtime(error.to_string()))?
+                );
+            } else if records.is_empty() {
+                println!("no sessions recorded in {}", dir.display());
+            } else {
+                println!(
+                    "{:<34} {:<10} {:<18} {:>12} {:<12} model_sha256",
+                    "session", "status", "mode", "model_bytes", "cache_roots"
+                );
+                for record in &records {
+                    println!(
+                        "{:<34} {:<10} {:<18} {:>12} {:<12} {}",
+                        record.session_id,
+                        record.status,
+                        record.mode,
+                        record.model_bytes,
+                        record.cache_before.len(),
+                        short_hash(&record.model_sha256)
+                    );
+                }
+                if records
+                    .iter()
+                    .any(|record| record.status != STATUS_COMPLETED)
+                {
+                    println!(
+                        "note: a session that is not 'completed' may have left partial cache files; run `sessions clean-cache ID` before reusing that cache"
+                    );
+                }
+            }
+        }
+        SessionsAction::Inspect { dir, id } => {
+            let journal = SessionJournal::open(&dir).map_err(map_journal)?;
+            let record = journal.load(&id).map_err(map_journal)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&record)
+                    .map_err(|error| CommandError::runtime(error.to_string()))?
+            );
+        }
+        SessionsAction::CleanCache { dir, id } => {
+            let journal = SessionJournal::open(&dir).map_err(map_journal)?;
+            let record = journal.load(&id).map_err(map_journal)?;
+            let cleanup = clean_incomplete_cache(&record).map_err(map_journal)?;
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&cleanup)
+                        .map_err(|error| CommandError::runtime(error.to_string()))?
+                );
+            } else {
+                let mut removed = 0u64;
+                let mut removed_bytes = 0u64;
+                for root in &cleanup.roots {
+                    removed = removed.saturating_add(root.removed.len() as u64);
+                    removed_bytes = removed_bytes.saturating_add(root.removed_bytes);
+                    println!(
+                        "{}: removed {} suspect file(s), {} B; kept {} pre-existing file(s)",
+                        root.root,
+                        root.removed.len(),
+                        root.removed_bytes,
+                        root.kept
+                    );
+                    for name in &root.removed {
+                        println!("  removed {name}");
+                    }
+                }
+                println!(
+                    "session {}: removed {removed} suspect file(s), {removed_bytes} B total",
+                    cleanup.session_id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tunnel_specs(
+    ssh: &[String],
+    host_keys: &[String],
+) -> Result<Vec<(SshTarget, String)>, CommandError> {
+    if ssh.len() != host_keys.len() {
+        return Err(CommandError::usage(format!(
+            "{} --ssh target(s) but {} --ssh-host-key value(s); provide exactly one pinned fingerprint per target, in the same order",
+            ssh.len(),
+            host_keys.len()
+        )));
+    }
+    let mut specs = Vec::with_capacity(ssh.len());
+    for (target_text, host_key) in ssh.iter().zip(host_keys) {
+        let target = SshTarget::parse(target_text)
+            .map_err(|error| CommandError::usage(error.to_string()))?;
+        validate_fingerprint(host_key).map_err(|error| CommandError::usage(error.to_string()))?;
+        if specs.iter().any(|(existing, _)| existing == &target) {
+            return Err(CommandError::usage(format!(
+                "SSH target {target} is listed more than once"
+            )));
+        }
+        specs.push((target, host_key.clone()));
+    }
+    Ok(specs)
+}
+
+/// Establish pinned SSH tunnels, verify the RPC protocol through each one and
+/// either hold them open (default) or close them after verification.
+///
+/// The forward is loopback-only on both sides. SSH authenticates and encrypts
+/// the transport; the raw RPC protocol behind it is still unauthenticated.
+pub fn tunnel(options: &CliOptions, args: TunnelArgs) -> Result<(), CommandError> {
+    if args.remote_port == 0 {
+        return Err(CommandError::usage("remote RPC port must be in 1..=65535"));
+    }
+    let specs = tunnel_specs(&args.ssh, &args.ssh_host_key)?;
+    let probe_timeout = Duration::from_millis(args.probe_timeout_ms.clamp(100, 30_000));
+    let mut tunnels = Vec::with_capacity(specs.len());
+    let mut records = Vec::with_capacity(specs.len());
+    for (target, host_key) in specs {
+        let mut tunnel_options = TunnelOptions::new(args.known_hosts.clone(), host_key);
+        tunnel_options.remote_port = args.remote_port;
+        tunnel_options.identity_file = args.identity.clone();
+        tunnel_options.connect_timeout = Duration::from_secs(args.connect_timeout.clamp(1, 60));
+        let tunnel =
+            SshTunnel::start(&target, &tunnel_options, &options.cancelled).map_err(map_tunnel)?;
+        let local = Endpoint::parse(&tunnel.local_endpoint())
+            .map_err(|error| CommandError::runtime(error.to_string()))?;
+        let probe = probe_rpc(&local, probe_timeout).map_err(|error| {
+            CommandError::evidence(format!(
+                "SSH tunnel to {target} is established, but the RPC capability probe through {local} failed: {error}"
+            ))
+        })?;
+        if !options.json {
+            let evidence = tunnel.evidence();
+            println!(
+                "{} -> {} (worker {})",
+                evidence.ssh_target, evidence.local_endpoint, evidence.remote_endpoint
+            );
+            println!(
+                "  host key {} pinned in {}",
+                evidence.host_key_fingerprint, evidence.known_hosts
+            );
+            println!(
+                "  ssh startup {:.1} ms; RPC protocol {} devices={}",
+                evidence.startup_ms, probe.protocol_version, probe.device_count
+            );
+            for device in &probe.devices {
+                println!(
+                    "  device {}: {} B free / {} B total",
+                    device.index, device.free_bytes, device.total_bytes
+                );
+            }
+            println!(
+                "  note: SSH encrypts and authenticates the transport; the RPC data plane behind it is not authenticated"
+            );
+        }
+        records.push(serde_json::json!({
+            "transport": tunnel.evidence(),
+            "rpc_probe": probe,
+            "rpc_authenticated": false,
+            "note": "SSH authenticates and encrypts the transport only; the raw RPC protocol remains unauthenticated"
+        }));
+        tunnels.push(tunnel);
+    }
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&records).unwrap_or_else(|_| "[]".to_owned())
+        );
+    }
+    if args.probe_only {
+        for tunnel in &mut tunnels {
+            tunnel.stop();
+        }
+        if !options.json {
+            println!(
+                "probe only: {} tunnel(s) verified and closed; no forwarding remains",
+                tunnels.len()
+            );
+        }
+        return Ok(());
+    }
+    if !options.json {
+        println!(
+            "holding {} tunnel(s) on 127.0.0.1; pass these local endpoints to run/status and press Ctrl+C to close",
+            tunnels.len()
+        );
+    }
+    while !options.cancelled.load(Ordering::SeqCst) {
+        for tunnel in &mut tunnels {
+            tunnel.ensure_running().map_err(map_tunnel)?;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for tunnel in &mut tunnels {
+        tunnel.stop();
+    }
+    if !options.json {
+        println!("closed {} tunnel(s)", tunnels.len());
+    }
+    Ok(())
+}
+
 fn parse_endpoints(texts: &[String]) -> Result<Vec<Endpoint>, CommandError> {
     Endpoint::parse_all(texts).map_err(|error| CommandError::usage(error.to_string()))
 }
@@ -571,6 +838,10 @@ struct RunConfig {
     allow_trusted_lan: bool,
     allow_unverified_compute: bool,
     measure_network: bool,
+    skip_admission: bool,
+    cache_dir: Option<PathBuf>,
+    cache_max_bytes: Option<String>,
+    session_dir: Option<PathBuf>,
 }
 
 impl From<&RunArgs> for RunConfig {
@@ -590,6 +861,10 @@ impl From<&RunArgs> for RunConfig {
             allow_trusted_lan: args.allow_trusted_lan,
             allow_unverified_compute: args.allow_unverified_compute,
             measure_network: args.measure_network,
+            skip_admission: args.skip_admission,
+            cache_dir: args.cache_dir.clone(),
+            cache_max_bytes: args.cache_max_bytes.clone(),
+            session_dir: args.session_dir.clone(),
         }
     }
 }
@@ -611,6 +886,10 @@ impl From<&BenchmarkArgs> for RunConfig {
             allow_trusted_lan: args.allow_trusted_lan,
             allow_unverified_compute: args.allow_unverified_compute,
             measure_network: args.measure_network,
+            skip_admission: args.skip_admission,
+            cache_dir: args.cache_dir.clone(),
+            cache_max_bytes: args.cache_max_bytes.clone(),
+            session_dir: args.session_dir.clone(),
         }
     }
 }
@@ -775,18 +1054,205 @@ fn network_report(
     })
 }
 
+const ADMISSION_WORKER_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct AdmissionWorkerPlan {
+    endpoint: String,
+    free_bytes: u64,
+    required_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AdmissionPlan {
+    controller_memory_probed: bool,
+    controller_available: Option<u64>,
+    controller_required: u64,
+    workers: Vec<AdmissionWorkerPlan>,
+}
+
+impl AdmissionPlan {
+    fn into_report(self, skipped_by_flag: bool) -> AdmissionReport {
+        let workers = self
+            .workers
+            .iter()
+            .map(|worker| AdmissionWorkerReport {
+                endpoint: worker.endpoint.clone(),
+                free_bytes: worker.free_bytes,
+                required_bytes: worker.required_bytes,
+                headroom_bytes: worker.free_bytes.saturating_sub(worker.required_bytes),
+                fits: worker.required_bytes <= worker.free_bytes,
+            })
+            .collect();
+        let mut notes = vec![
+            "Admission upper-bounds each worker shard from the split that is actually executed: ceiling share of per-block weights, proportional KV cache, per-worker scratch and a runtime reserve.".to_owned(),
+            "Free memory comes from the read-only RPC probe and is a point-in-time estimate, not a reservation.".to_owned(),
+            "Host multiprocess runs share physical RAM; admission does not demonstrate pooled phone capacity.".to_owned(),
+        ];
+        if skipped_by_flag {
+            notes.push(
+                "Admission was recorded but not enforced because --skip-admission was passed."
+                    .to_owned(),
+            );
+        }
+        AdmissionReport {
+            enforced: !skipped_by_flag,
+            skipped_by_flag,
+            controller_memory_probed: self.controller_memory_probed,
+            controller_available_bytes: self.controller_available,
+            controller_required_bytes: self.controller_required,
+            worker_reserve_bytes: ADMISSION_WORKER_RESERVE_BYTES,
+            scratch_bytes: pocketstation_core::plan::DEFAULT_SCRATCH_BYTES,
+            workers,
+            notes,
+        }
+    }
+}
+
+fn ceil_div(numerator: u128, denominator: u128) -> Result<u128, CommandError> {
+    if denominator == 0 {
+        return Err(CommandError::runtime(
+            "admission share arithmetic divided by zero",
+        ));
+    }
+    Ok(numerator / denominator + u128::from(numerator % denominator != 0))
+}
+
+/// Bound each worker's shard for the split the backend will actually use and
+/// compare it with the free memory the worker itself reported.
+///
+/// This is deliberately conservative: every worker is charged the ceiling of
+/// its proportional block weights and the ceiling of its proportional layer
+/// count, so rounding never hides a shortfall.
+fn build_admission(
+    summary: &ModelSummary,
+    ctx: u32,
+    split: &[f32],
+    capabilities: &[RpcCapabilities],
+) -> Result<AdmissionPlan, CommandError> {
+    if summary.block_weight_bytes.len() != summary.block_count as usize {
+        return Err(CommandError::model(
+            "model summary has no per-block weight bytes; cannot bound admission",
+        ));
+    }
+    if capabilities.len() != split.len() {
+        return Err(CommandError::evidence(
+            "internal: worker capability count does not match the tensor split",
+        ));
+    }
+    let kv_per_layer = summary
+        .kv_bytes_per_layer(u64::from(ctx))
+        .map_err(|error| CommandError::model(error.to_string()))?;
+    let total_block_weight = summary
+        .block_weight_bytes
+        .iter()
+        .try_fold(0u128, |total, bytes| total.checked_add(u128::from(*bytes)))
+        .ok_or_else(|| CommandError::model("block weight total overflows"))?;
+    let weights: Vec<u128> = split
+        .iter()
+        .map(|value| (f64::from(*value) * 1_000_000.0).round() as u128)
+        .collect();
+    if weights.contains(&0) {
+        return Err(CommandError::usage(
+            "--tensor-split produced a zero-weight worker; every worker needs a positive share",
+        ));
+    }
+    let total_weight = weights
+        .iter()
+        .try_fold(0u128, |total, weight| total.checked_add(*weight))
+        .ok_or_else(|| CommandError::usage("tensor split weights overflow"))?;
+    let scratch = u128::from(pocketstation_core::plan::DEFAULT_SCRATCH_BYTES);
+    let reserve = u128::from(ADMISSION_WORKER_RESERVE_BYTES);
+    let block_count = u128::from(summary.block_count);
+    let mut workers = Vec::with_capacity(capabilities.len());
+    for (index, capability) in capabilities.iter().enumerate() {
+        let free_bytes = capability.devices.iter().fold(0u64, |total, device| {
+            total.saturating_add(device.free_bytes)
+        });
+        let layers = ceil_div(
+            block_count
+                .checked_mul(weights[index])
+                .ok_or_else(|| CommandError::model("layer share overflows"))?,
+            total_weight,
+        )?;
+        let weight_bytes = ceil_div(
+            total_block_weight
+                .checked_mul(weights[index])
+                .ok_or_else(|| CommandError::model("weight share overflows"))?,
+            total_weight,
+        )?;
+        let mut required = weight_bytes
+            .checked_add(
+                u128::from(kv_per_layer)
+                    .checked_mul(layers)
+                    .ok_or_else(|| CommandError::model("KV share overflows"))?,
+            )
+            .and_then(|total| total.checked_add(scratch))
+            .and_then(|total| total.checked_add(reserve))
+            .ok_or_else(|| CommandError::model("worker shard requirement overflows"))?;
+        if index + 1 == capabilities.len() {
+            required = required
+                .checked_add(u128::from(summary.output_weight_bytes))
+                .ok_or_else(|| CommandError::model("output weight requirement overflows"))?;
+        }
+        workers.push(AdmissionWorkerPlan {
+            endpoint: capability.endpoint.clone(),
+            free_bytes,
+            required_bytes: u64::try_from(required)
+                .map_err(|_| CommandError::model("worker shard requirement exceeds u64"))?,
+        });
+    }
+    let controller_required = summary
+        .input_weight_bytes
+        .checked_add(pocketstation_core::plan::DEFAULT_CONTROLLER_RESERVE_BYTES)
+        .ok_or_else(|| CommandError::model("controller requirement overflows"))?;
+    let controller_available = hostinfo::memory_info().map(|info| info.available_bytes);
+    Ok(AdmissionPlan {
+        controller_memory_probed: controller_available.is_some(),
+        controller_available,
+        controller_required,
+        workers,
+    })
+}
+
 fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, CommandError> {
     let backend = backend(options)?;
-    let (_summary, model_report) = load_model(&config.model)?;
+    let (summary, model_report) = load_model(&config.model)?;
     let (endpoints, spawned) = resolve_workers(config)?;
     let split = parse_tensor_split(config.tensor_split.as_deref(), endpoints.len())?;
     let session_id = new_session_id();
 
     let log_dir = config.worker_logs.clone().unwrap_or_else(temp_log_dir);
+    let cache_root = config
+        .cache_dir
+        .as_deref()
+        .map(prepare_cache_root)
+        .transpose()?;
+    if config.cache_max_bytes.is_some() && cache_root.is_none() {
+        return Err(CommandError::usage(
+            "--cache-max-bytes requires --cache-dir",
+        ));
+    }
+    let cache_max_bytes = config
+        .cache_max_bytes
+        .as_deref()
+        .map(parse_size)
+        .transpose()?;
+    let worker_cache = cache_root.as_ref().map(|root| WorkerCache {
+        root: root.clone(),
+        max_bytes: cache_max_bytes,
+    });
     let mut workers = if spawned {
         Some(
-            WorkerSet::spawn(&endpoints, &backend, config.threads, &log_dir, &session_id)
-                .map_err(map_backend)?,
+            WorkerSet::spawn(
+                &endpoints,
+                &backend,
+                config.threads,
+                &log_dir,
+                &session_id,
+                worker_cache.as_ref(),
+            )
+            .map_err(map_backend)?,
         )
     } else {
         None
@@ -806,6 +1272,33 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
             })
         })
         .collect::<Result<_, _>>()?;
+    // Admission runs before any weight transfer: the backend will allocate
+    // these shards, so a worker that cannot hold its share must fail now.
+    let admission_plan = build_admission(&summary, config.ctx, &split, &capabilities)?;
+    if !config.skip_admission {
+        if let (true, Some(available)) = (
+            admission_plan.controller_memory_probed,
+            admission_plan.controller_available,
+        ) {
+            if available < admission_plan.controller_required {
+                return Err(CommandError::evidence(format!(
+                    "admission rejected before model loading: controller has {available} B available but needs {} B for input tensors and reserve",
+                    admission_plan.controller_required
+                )));
+            }
+        }
+        if let Some(worker) = admission_plan
+            .workers
+            .iter()
+            .find(|worker| worker.required_bytes > worker.free_bytes)
+        {
+            return Err(CommandError::evidence(format!(
+                "admission rejected before model loading: worker {} would need at least {} B but its probe reported {} B free; free memory, lower --ctx, adjust --tensor-split, or pass --skip-admission to accept the risk",
+                worker.endpoint, worker.required_bytes, worker.free_bytes
+            )));
+        }
+    }
+    let admission = admission_plan.into_report(config.skip_admission);
     let proxy_set = if config.measure_network {
         Some(RpcProxySet::start(&endpoints).map_err(map_backend)?)
     } else {
@@ -834,6 +1327,51 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
                 .collect()
         })
         .unwrap_or_default();
+
+    let cache_roots: Vec<PathBuf> = workers
+        .as_ref()
+        .map(|set| {
+            set.workers()
+                .iter()
+                .filter_map(|worker| worker.cache_root.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let journal = config
+        .session_dir
+        .as_deref()
+        .map(SessionJournal::open)
+        .transpose()
+        .map_err(map_journal)?;
+    let mut session_record = match &journal {
+            Some(_) => Some(SessionRecord {
+            schema: JOURNAL_SCHEMA,
+            session_id: session_id.clone(),
+            started_unix_seconds: unix_seconds(),
+            finished_unix_seconds: None,
+            status: STATUS_STARTED.to_owned(),
+            mode: if spawned {
+                "multiprocess_host".to_owned()
+            } else {
+                "manual_workers".to_owned()
+            },
+            model_sha256: model_report.sha256.clone(),
+            model_bytes: model_report.bytes,
+            ctx: config.ctx,
+            endpoints: endpoints.iter().map(|value| value.to_string()).collect(),
+                cache_before: snapshot_cache(&cache_roots).map_err(map_journal)?,
+            cache_after: Vec::new(),
+            output_sha256: None,
+            notes: vec![
+                "Cache snapshots cover controller-managed worker caches only; a manual remote worker owns its local cache.".to_owned(),
+                "A record left in 'started' means the run never reported success; sessions clean-cache treats cache files that appeared during it as suspect.".to_owned(),
+            ],
+        }),
+        None => None,
+    };
+    if let (Some(journal), Some(record)) = (&journal, &session_record) {
+        journal.write(record).map_err(map_journal)?;
+    }
 
     let request = InferenceRequest {
         session_id: session_id.clone(),
@@ -914,6 +1452,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         };
         worker_reports.push(WorkerReport {
             endpoint: endpoint.to_string(),
+            planned_bytes: admission.workers.get(index).map(|plan| plan.required_bytes),
             capability: capabilities.get(index).cloned(),
             rpc_endpoint: if config.measure_network {
                 Some(needle.clone())
@@ -941,12 +1480,32 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
             } else {
                 None
             },
+            cache_root: workers.as_ref().and_then(|workers| {
+                workers.workers()[index]
+                    .cache_root
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+            }),
         });
     }
 
     // Explicitly stop workers before reporting; no background processes remain.
     if let Some(mut workers) = workers.take() {
         workers.terminate_all();
+    }
+
+    if admission.enforced {
+        if let Some(worker) = worker_reports
+            .iter()
+            .zip(admission.workers.iter())
+            .find(|(report, plan)| report.allocated_bytes > plan.free_bytes)
+        {
+            let (report, plan) = worker;
+            return Err(CommandError::evidence(format!(
+                "effective allocation of {} B on {} exceeds the {} B its probe reported free; refusing to report a possibly unsafe placement",
+                report.allocated_bytes, report.endpoint, plan.free_bytes
+            )));
+        }
     }
 
     let participating = worker_reports
@@ -1004,6 +1563,7 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         },
         metrics: MetricReport::new(&output.metric),
         evidence: output.evidence,
+        admission,
         workers: worker_reports,
         verification: VerificationReport {
             status: if compute_verified {
@@ -1030,6 +1590,13 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
             ],
         },
     };
+    if let (Some(journal), Some(record)) = (&journal, &mut session_record) {
+        record.status = STATUS_COMPLETED.to_owned();
+        record.finished_unix_seconds = Some(unix_seconds());
+        record.cache_after = snapshot_cache(&cache_roots).map_err(map_journal)?;
+        record.output_sha256 = Some(report.output.sha256.clone());
+        journal.write(record).map_err(map_journal)?;
+    }
     Ok(report)
 }
 
@@ -1077,6 +1644,9 @@ pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandE
         },
         metrics: MetricReport::new(&output.metric),
         evidence: output.evidence,
+        admission: AdmissionReport::not_enforced(
+            "Single-device baseline: no worker admission applies.",
+        ),
         workers: Vec::new(),
         verification: VerificationReport {
             status: "baseline_only".to_owned(),
@@ -1198,12 +1768,43 @@ fn print_run(options: &CliOptions, report: &RunReport) {
         report.metrics.decode_tokens_per_second,
         report.metrics.output_tokens
     );
+    if report.admission.enforced || !report.admission.workers.is_empty() {
+        let controller_free = report
+            .admission
+            .controller_available_bytes
+            .map(|value| format!("{value} B"))
+            .unwrap_or_else(|| "unprobed".to_owned());
+        println!(
+            "admission: {} (controller free={controller_free} required={} B worker_reserve={} B)",
+            if report.admission.enforced {
+                "enforced"
+            } else {
+                "recorded, not enforced"
+            },
+            report.admission.controller_required_bytes,
+            report.admission.worker_reserve_bytes
+        );
+        for worker in &report.admission.workers {
+            println!(
+                "  {} planned={} B free={} B headroom={} B fits={}",
+                worker.endpoint,
+                worker.required_bytes,
+                worker.free_bytes,
+                worker.headroom_bytes,
+                worker.fits
+            );
+        }
+    }
     if !report.workers.is_empty() {
         println!("workers:");
         for worker in &report.workers {
             println!(
-                "  {} allocated={} B rss={} B graph_compute={} cpu_ms={} log={}",
+                "  {} planned={} allocated={} B rss={} B graph_compute={} cpu_ms={} log={} cache={}",
                 worker.endpoint,
+                worker
+                    .planned_bytes
+                    .map(|value| format!("{value} B"))
+                    .unwrap_or_else(|| "unknown".to_owned()),
                 worker.allocated_bytes,
                 worker
                     .rss_bytes
@@ -1217,7 +1818,8 @@ fn print_run(options: &CliOptions, report: &RunReport) {
                     .cpu_time_ms
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| "unknown".to_owned()),
-                worker.log_path.as_deref().unwrap_or("remote")
+                worker.log_path.as_deref().unwrap_or("remote"),
+                worker.cache_root.as_deref().unwrap_or("none")
             );
             if let Some(capability) = &worker.capability {
                 let free: u64 = capability
@@ -1369,6 +1971,10 @@ mod tests {
             allow_trusted_lan: false,
             allow_unverified_compute: false,
             measure_network: false,
+            skip_admission: false,
+            cache_dir: None,
+            cache_max_bytes: None,
+            session_dir: None,
         }
     }
 
@@ -1416,5 +2022,28 @@ mod tests {
             .map(|index| format!("127.0.0.1:{}", 50052 + index))
             .collect();
         assert!(resolve_workers(&request).is_err());
+    }
+
+    #[test]
+    fn admission_shares_round_up_never_down() {
+        assert_eq!(ceil_div(10, 3).unwrap(), 4);
+        assert_eq!(ceil_div(9, 3).unwrap(), 3);
+        assert_eq!(ceil_div(0, 3).unwrap(), 0);
+        assert!(ceil_div(1, 0).is_err());
+    }
+
+    #[test]
+    fn every_ssh_target_needs_its_own_pinned_fingerprint() {
+        let ssh = vec!["u0_a123@192.168.43.21".to_owned()];
+        let fingerprint = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".to_owned();
+        assert!(tunnel_specs(&ssh, &[]).is_err());
+        assert!(tunnel_specs(&ssh, &[fingerprint.clone(), fingerprint.clone()]).is_err());
+        assert!(tunnel_specs(&ssh, &["not-a-fingerprint".to_owned()]).is_err());
+        let specs = tunnel_specs(&ssh, std::slice::from_ref(&fingerprint)).expect("paired target");
+        assert_eq!(specs[0].0.port, 22);
+        assert_eq!(specs[0].1, fingerprint);
+
+        let duplicated = vec![ssh[0].clone(), ssh[0].clone()];
+        assert!(tunnel_specs(&duplicated, &[fingerprint.clone(), fingerprint]).is_err());
     }
 }

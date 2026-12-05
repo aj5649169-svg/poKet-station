@@ -38,6 +38,8 @@ enum Command {
     Worker(WorkerArgs),
     /// Probe worker RPC protocol, device count and memory (read-only, unauthenticated).
     Status(StatusArgs),
+    /// Open pinned, loopback-only SSH tunnels to workers and verify RPC through them.
+    Tunnel(TunnelArgs),
     /// Estimate contiguous layer placement for declared worker memory.
     Plan(PlanArgs),
     /// Run the model on the local CPU alone as a correctness baseline.
@@ -48,6 +50,8 @@ enum Command {
     Benchmark(BenchmarkArgs),
     /// Inspect, prune or clear the pinned RPC server's tensor cache.
     Cache(CacheArgs),
+    /// List persisted run sessions and clean cache files from interrupted runs.
+    Sessions(SessionsArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -100,12 +104,67 @@ enum CacheAction {
 }
 
 #[derive(Debug, clap::Args)]
+struct SessionsArgs {
+    #[command(subcommand)]
+    action: SessionsAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsAction {
+    /// List recorded sessions, newest first.
+    List {
+        /// Journal directory written by run/benchmark --session-dir.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+    },
+    /// Show one session record as JSON.
+    Inspect {
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+        id: String,
+    },
+    /// Remove cache files that appeared during an interrupted session.
+    CleanCache {
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+        id: String,
+    },
+}
+
+#[derive(Debug, clap::Args)]
 struct StatusArgs {
     /// Worker endpoints as HOST:PORT.
     #[arg(long = "worker", required = true)]
     workers: Vec<String>,
     #[arg(long, default_value_t = 500)]
     timeout_ms: u64,
+}
+
+#[derive(Debug, clap::Args)]
+struct TunnelArgs {
+    /// SSH destination USER@HOST[:PORT]. Repeat once per worker.
+    #[arg(long = "ssh", required = true, value_name = "USER@HOST[:PORT]")]
+    ssh: Vec<String>,
+    /// Pinned OpenSSH SHA256 host-key fingerprint, in the same order as --ssh.
+    #[arg(long = "ssh-host-key", required = true, value_name = "SHA256:...")]
+    ssh_host_key: Vec<String>,
+    /// known_hosts file holding the pinned keys. No other trust store is used.
+    #[arg(long, value_name = "FILE")]
+    known_hosts: PathBuf,
+    /// Private key for SSH authentication (must not be group/world accessible).
+    #[arg(long, value_name = "FILE")]
+    identity: Option<PathBuf>,
+    /// RPC port on the worker's loopback interface.
+    #[arg(long, default_value_t = 50052)]
+    remote_port: u16,
+    #[arg(long, default_value_t = 10)]
+    connect_timeout: u64,
+    /// Read-only RPC capability probe deadline per tunnel.
+    #[arg(long, default_value_t = 2000)]
+    probe_timeout_ms: u64,
+    /// Verify the tunnels and close them instead of holding them open.
+    #[arg(long)]
+    probe_only: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -185,6 +244,20 @@ struct RunArgs {
     /// executor at phase markers so model, prefill and decode traffic are exact.
     #[arg(long)]
     measure_network: bool,
+    /// Record admission but do not reject a plan that exceeds probed memory.
+    #[arg(long)]
+    skip_admission: bool,
+    /// Enable the upstream tensor cache under DIR, one private subdirectory per
+    /// spawned worker. Writes are not atomic and not authenticated.
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+    /// Preflight-prune each worker cache to SIZE before startup (not a live quota).
+    #[arg(long, value_name = "SIZE")]
+    cache_max_bytes: Option<String>,
+    /// Persist a private run journal under DIR for inspection and restart-safe
+    /// cache cleanup.
+    #[arg(long, value_name = "DIR")]
+    session_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -218,6 +291,19 @@ struct BenchmarkArgs {
     /// Measure exact RPC payload bytes and phase deltas through a loopback relay.
     #[arg(long)]
     measure_network: bool,
+    #[arg(long)]
+    skip_admission: bool,
+    /// Enable the upstream tensor cache under DIR, one private subdirectory per
+    /// spawned worker. Writes are not atomic and not authenticated.
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
+    /// Preflight-prune each worker cache to SIZE before startup (not a live quota).
+    #[arg(long, value_name = "SIZE")]
+    cache_max_bytes: Option<String>,
+    /// Persist a private run journal under DIR for inspection and restart-safe
+    /// cache cleanup.
+    #[arg(long, value_name = "DIR")]
+    session_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 3)]
     runs: usize,
 }
@@ -235,11 +321,13 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Worker(args) => commands::worker(&options, args),
         Command::Status(args) => commands::status(&options, args),
+        Command::Tunnel(args) => commands::tunnel(&options, args),
         Command::Plan(args) => commands::plan(&options, args),
         Command::Baseline(args) => commands::baseline(&options, args),
         Command::Run(args) => commands::run(&options, args),
         Command::Benchmark(args) => commands::benchmark(&options, args),
         Command::Cache(args) => commands::cache(&options, args),
+        Command::Sessions(args) => commands::sessions(&options, args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -272,4 +272,78 @@ if "${BIN}" plan --model "${ROOT}/fixtures/generated/tiny-pocket-f16.gguf" \
 fi
 echo "insufficient-memory rejection: PASS"
 
-echo "distributed test: PASS (F16 + F32, 2/3/4 workers, repeated runs, failure paths)"
+# --------------------------------------------------------------- Gate B/C/D
+echo "--- Gate C/D: admission, private per-worker cache, session journal ---"
+CACHE_ROOT="${EVIDENCE}/cache-root"
+SESSION_DIR="${EVIDENCE}/sessions"
+rm -rf "${CACHE_ROOT}" "${SESSION_DIR}"
+mkdir -p "${CACHE_ROOT}"
+chmod 700 "${CACHE_ROOT}"
+
+"${BIN}" run --model "${ROOT}/fixtures/generated/tiny-pocket-f16.gguf" \
+    --prompt "${PROMPT}" --ctx "${CTX}" --max-tokens "${TOKENS}" \
+    --spawn-workers 2 --base-port "$((BASE_PORT + 90))" \
+    --cache-dir "${CACHE_ROOT}" --session-dir "${SESSION_DIR}" \
+    --worker-logs "${EVIDENCE}/gate-cd-logs" --json \
+    > "${EVIDENCE}/gate-cd-run.json"
+
+python3 - "${EVIDENCE}/gate-cd-run.json" <<'PYCHECK'
+import json, sys
+report = json.load(open(sys.argv[1]))
+admission = report["admission"]
+assert admission["enforced"] is True, "admission must be enforced by default"
+assert admission["workers"], "admission must describe every worker"
+for worker in admission["workers"]:
+    assert worker["fits"], f"worker {worker['endpoint']} did not fit"
+for worker in report["workers"]:
+    assert worker["planned_bytes"], "planned bytes missing"
+    assert worker["allocated_bytes"] > 0, "allocated bytes missing"
+    assert worker["cache_root"], "per-worker cache root missing"
+print("admission and effective allocation: PASS")
+PYCHECK
+
+test "$(stat -c '%a' "${CACHE_ROOT}")" = "700"
+for dir in "${CACHE_ROOT}/worker-0" "${CACHE_ROOT}/worker-1"; do
+    test -d "${dir}" || { echo "missing worker cache ${dir}" >&2; exit 1; }
+    test "$(stat -c '%a' "${dir}")" = "700"
+done
+test "$(stat -c '%a' "${SESSION_DIR}")" = "700"
+SESSION_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["session_id"])' "${EVIDENCE}/gate-cd-run.json")"
+test -f "${SESSION_DIR}/${SESSION_ID}.json"
+test "$(stat -c '%a' "${SESSION_DIR}/${SESSION_ID}.json")" = "600"
+"${BIN}" sessions list --dir "${SESSION_DIR}" | grep -q "${SESSION_ID}"
+if "${BIN}" sessions clean-cache --dir "${SESSION_DIR}" "${SESSION_ID}" > /dev/null 2>&1; then
+    echo "clean-cache accepted a completed session" >&2
+    exit 1
+fi
+echo "private per-worker cache and session journal: PASS"
+
+echo "--- Gate B: pinned SSH tunnel refusal paths (no sshd required) ---"
+if command -v ssh-keygen > /dev/null 2>&1; then
+    SSH_DIR="${EVIDENCE}/ssh"
+    rm -rf "${SSH_DIR}"
+    mkdir -p "${SSH_DIR}"
+    chmod 700 "${SSH_DIR}"
+    ssh-keygen -q -t ed25519 -N "" -C pocketstation-test -f "${SSH_DIR}/host"
+    printf '[127.0.0.1]:65022 %s\n' "$(cat "${SSH_DIR}/host.pub")" > "${SSH_DIR}/known_hosts"
+    chmod 600 "${SSH_DIR}/known_hosts"
+    if "${BIN}" tunnel --ssh nobody@127.0.0.1:65022 \
+        --ssh-host-key SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \
+        --known-hosts "${SSH_DIR}/known_hosts" --probe-only \
+        > "${EVIDENCE}/tunnel-wrong-key.log" 2>&1; then
+        echo "tunnel accepted a host key that does not match the pin" >&2
+        exit 1
+    fi
+    grep -q "does not match the pinned fingerprint" "${EVIDENCE}/tunnel-wrong-key.log"
+    if "${BIN}" tunnel --ssh nobody@127.0.0.1:65022 \
+        --known-hosts "${SSH_DIR}/known_hosts" --probe-only \
+        > "${EVIDENCE}/tunnel-missing-pin.log" 2>&1; then
+        echo "tunnel accepted a target without a pinned fingerprint" >&2
+        exit 1
+    fi
+    echo "pinned host key enforcement: PASS (a successful tunnel is NOT RUN: no sshd here)"
+else
+    echo "pinned host key enforcement: SKIPPED (ssh-keygen unavailable)"
+fi
+
+echo "distributed test: PASS (F16 + F32, 2/3/4 workers, repeated runs, failure paths, admission, cache/journal, host-key pinning)"

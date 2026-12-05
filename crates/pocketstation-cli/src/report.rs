@@ -134,7 +134,10 @@ pub struct WorkerReport {
     pub rpc_endpoint: Option<String>,
     /// Exact byte counts from the loopback relay, including phase deltas.
     pub network: Option<WorkerNetworkReport>,
+    /// Admission upper bound for this worker's shard, when admission ran.
+    pub planned_bytes: Option<u64>,
     /// Model buffer bytes reported by the backend loader for this endpoint.
+    /// This is the effective allocation, which may differ from the request.
     pub allocated_bytes: u64,
     /// `None` when the controller did not have the worker's log.
     pub graph_compute_messages: Option<usize>,
@@ -142,6 +145,50 @@ pub struct WorkerReport {
     /// Resident set of the worker process, observed before termination.
     pub rss_bytes: Option<u64>,
     pub log_path: Option<String>,
+    /// Private per-worker cache root, when the controller manages one.
+    pub cache_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdmissionWorkerReport {
+    pub endpoint: String,
+    /// Point-in-time free memory reported by the read-only RPC probe.
+    pub free_bytes: u64,
+    /// Conservative upper bound for this worker's shard plus reserves.
+    pub required_bytes: u64,
+    pub headroom_bytes: u64,
+    pub fits: bool,
+}
+
+/// Controller-side admission decision. This is a preflight comparison against
+/// probed free memory, not proof that the backend allocated the same amount.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdmissionReport {
+    pub enforced: bool,
+    pub skipped_by_flag: bool,
+    pub controller_memory_probed: bool,
+    pub controller_available_bytes: Option<u64>,
+    pub controller_required_bytes: u64,
+    pub worker_reserve_bytes: u64,
+    pub scratch_bytes: u64,
+    pub workers: Vec<AdmissionWorkerReport>,
+    pub notes: Vec<String>,
+}
+
+impl AdmissionReport {
+    pub fn not_enforced(reason: &str) -> Self {
+        Self {
+            enforced: false,
+            skipped_by_flag: false,
+            controller_memory_probed: false,
+            controller_available_bytes: None,
+            controller_required_bytes: 0,
+            worker_reserve_bytes: 0,
+            scratch_bytes: 0,
+            workers: Vec::new(),
+            notes: vec![reason.to_owned()],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,6 +222,8 @@ pub struct RunReport {
     pub output: OutputReport,
     pub metrics: MetricReport,
     pub evidence: BackendEvidence,
+    /// Preflight admission against probed worker memory for the executed split.
+    pub admission: AdmissionReport,
     pub workers: Vec<WorkerReport>,
     pub verification: VerificationReport,
 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use pocketstation_core::Endpoint;
 
+use crate::cache::prune_cache;
 use crate::executor::WorkerIdentity;
 use crate::hostinfo;
 use crate::paths::{BackendError, BackendPaths};
@@ -18,6 +19,8 @@ const READY_POLL: Duration = Duration::from_millis(50);
 pub struct SpawnedWorker {
     pub endpoint: Endpoint,
     pub log_path: PathBuf,
+    /// Private per-worker upstream cache root, when caching is enabled.
+    pub cache_root: Option<PathBuf>,
     pub pid: u32,
     start_ticks: Option<u64>,
     child: Option<Child>,
@@ -60,6 +63,20 @@ impl Drop for SpawnedWorker {
     }
 }
 
+/// Controller-managed cache configuration for spawned workers.
+///
+/// Each worker gets its own private subdirectory. Upstream appends `rpc/` and
+/// writes without atomic renames, so sharing one directory between concurrent
+/// workers could interleave partial files. Isolation is enforced here, not by
+/// upstream.
+#[derive(Debug, Clone)]
+pub struct WorkerCache {
+    pub root: PathBuf,
+    /// Preflight prune bound applied to each worker directory before startup.
+    /// This is not a live quota.
+    pub max_bytes: Option<u64>,
+}
+
 pub struct WorkerSet {
     workers: Vec<SpawnedWorker>,
 }
@@ -71,15 +88,25 @@ impl WorkerSet {
         threads: u32,
         log_dir: &Path,
         session_id: &str,
+        cache: Option<&WorkerCache>,
     ) -> Result<Self, BackendError> {
         std::fs::create_dir_all(log_dir).map_err(|source| BackendError::Io {
             path: log_dir.to_path_buf(),
             source,
         })?;
         let mut workers = Vec::with_capacity(endpoints.len());
-        for endpoint in endpoints {
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            let cache_root = match cache {
+                Some(cache) => Some(prepare_worker_cache(cache, index)?),
+                None => None,
+            };
             workers.push(spawn_worker(
-                endpoint, backend, threads, log_dir, session_id,
+                endpoint,
+                backend,
+                threads,
+                log_dir,
+                session_id,
+                cache_root.as_deref(),
             )?);
         }
         Ok(Self { workers })
@@ -114,12 +141,42 @@ impl Drop for WorkerSet {
     }
 }
 
+/// Create a private cache directory for one spawned worker and apply the
+/// preflight prune bound.
+fn prepare_worker_cache(cache: &WorkerCache, index: usize) -> Result<PathBuf, BackendError> {
+    let root = cache.root.join(format!("worker-{index}"));
+    std::fs::create_dir_all(&root).map_err(|source| BackendError::Io {
+        path: root.clone(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).map_err(
+            |source| BackendError::Io {
+                path: root.clone(),
+                source,
+            },
+        )?;
+    }
+    if let Some(max_bytes) = cache.max_bytes {
+        prune_cache(&root, max_bytes).map_err(|error| {
+            BackendError::Spawn(format!(
+                "cache preflight for {} failed: {error}",
+                root.display()
+            ))
+        })?;
+    }
+    Ok(root)
+}
+
 pub fn spawn_worker(
     endpoint: &Endpoint,
     backend: &BackendPaths,
     threads: u32,
     log_dir: &Path,
     session_id: &str,
+    cache_root: Option<&Path>,
 ) -> Result<SpawnedWorker, BackendError> {
     let log_path = log_dir.join(format!(
         "worker-{}-{}.log",
@@ -148,6 +205,11 @@ pub fn spawn_worker(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));
+    if let Some(cache_root) = cache_root {
+        // Upstream: `-c` enables the cache; LLAMA_CACHE is the root and the
+        // server appends `rpc/`.
+        command.arg("-c").env("LLAMA_CACHE", cache_root);
+    }
     configure_child_lifetime(&mut command);
 
     let mut child = command.spawn().map_err(|error| {
@@ -175,6 +237,7 @@ pub fn spawn_worker(
                 return Ok(SpawnedWorker {
                     endpoint: endpoint.clone(),
                     log_path,
+                    cache_root: cache_root.map(Path::to_path_buf),
                     pid,
                     start_ticks,
                     child: Some(child),
