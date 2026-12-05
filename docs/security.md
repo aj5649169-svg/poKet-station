@@ -281,3 +281,19 @@ its stdin. The protocol is a local framing boundary, not a security control:
 - The RPC data plane used by resident sessions is the same unauthenticated,
   unencrypted channel described above; resident mode does not change its trust
   model.
+
+## Remote probe and cache ownership
+
+- `pocketstation remote` refuses to probe unless SSH verified a caller-supplied
+  SHA-256 host key against a caller-supplied `known_hosts` file with strict
+  checking. The refusal happens before any connection attempt. This
+  authenticates the SSH server and encrypts the transport; the RPC protocol
+  behind it is still unauthenticated, and the evidence label says so.
+- Cache cleanup takes an exclusive lock file inside the cache root. The lock
+  records PID and process start ticks, so a recycled PID does not inherit
+  ownership and a crashed controller's lock is recovered. This is advisory
+  between Pocket Station processes, not a security boundary against another
+  local user who can already write the cache directory.
+- `--cache-live-quota` deletes only regular 16-hex cache files, never symlinks
+  or unrelated entries. It is best effort against a writer that does not
+  cooperate.

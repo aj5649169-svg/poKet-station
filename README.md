@@ -167,6 +167,8 @@ pocketstation resident   --model FILE (--prompt TEXT ... | stdin lines) (--worke
 pocketstation benchmark  --model FILE --prompt TEXT --spawn-workers N [--runs N]
 pocketstation cache      status|clear|prune --dir DIR [--max-bytes SIZE] [--json]
 pocketstation sessions   list|inspect|clean-cache --dir DIR [ID]
+pocketstation remote     --ssh USER@HOST[:PORT] --ssh-host-key SHA256:... --known-hosts FILE
+pocketstation link-probe --worker HOST:PORT [--samples N] [--json]
 ```
 
 `status` performs the pinned RPC HELLO handshake and read-only `DEVICE_COUNT` /
@@ -191,6 +193,13 @@ bounded output; weights are not transferred again. Requests are therefore
 independent, not a shared conversation: a repeated prompt reproduces identical
 bytes even after an intervening different prompt. One model load is reported
 once, and the session journal records `mode: resident`.
+
+`run` accepts `--auto-plan` (derive the split from probed capacity) and the
+lab flags `--impair-latency-ms`, `--impair-jitter-ms` and `--impair-bandwidth-bps`,
+which require `--measure-network`. `--cache-live-quota` bounds spawned-worker
+caches during the run, with an exclusive cleanup lock. `remote` refuses any
+probe that is not carried by a pinned, strict SSH tunnel, and `link-probe`
+reports nearest-rank RTT percentiles.
 
 Each invocation also receives a 128-bit session ID. It is written to the report,
 passed to spawned workers, and echoed by the native executor; a metric from a

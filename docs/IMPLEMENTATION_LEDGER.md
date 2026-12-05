@@ -36,6 +36,10 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
   all three jobs passed on `6edfc23`. Run
   [#8](https://github.com/aj5649169-svg/poKet-station/actions/runs/47289403907)
   passed the same jobs on the preceding measured-network commit `84fc1ef`.
+- Phase III workstreams B-E are implemented and host-verified on
+  `8387c96`+; 96 unit tests, Clippy/fmt clean, `scripts/test-{remote,placement,link-lab,quota}.sh`
+  PASS. No physical device, sshd or phone was available: remote success path and
+  all device runtime remain NOT RUN.
 - Phase III resident runtime (Workstream A) is implemented but **not yet
   CI-verified**: native `Engine` refactor with `--resident`, line protocol v1,
   exact per-request `llama_memory_clear`, Rust `ResidentSession`, CLI
@@ -70,10 +74,10 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 | Phase III-C execution admission/effective placement | HOST-VERIFIED | Shard bound uses the executed split; 2 workers: required 179,944,192 B / 216,809,344 B vs 4,294,967,296 B free, allocated 15,938,355 B / 44,837,110 B; allocation above probed free memory is refused |
 | Phase III-D persistent sessions and cache reuse | HOST-VERIFIED | Per-worker `0700` cache roots; cold 44,966,915 B vs warm 8,102,601 B worker tx (36,864,000 B file, identical output); `0700` journal with `0600` records; interrupted-run cleanup removed only post-snapshot files and completed sessions are refused |
 | Phase III-A resident runtime | IMPLEMENTED, HOST-VERIFIED (not CI-verified) | One executor process per session: single model/context load, bounded `GEN`/`RESET`/`CLOSE` frames, per-request KV clear, one-shot output parity, repeated-prompt independence, worker-loss abort and port reuse; see `docs/verification.md` |
-| Phase III-B remote worker evidence | NOT STARTED | Pinned tunnel exists; remote probe helper and evidence classification not implemented |
-| Phase III-C adaptive auto-placement | NOT STARTED | Admission uses the operator-provided split; no split derived from probed capacity and no constrained-budget seam |
-| Phase III-D network latency lab | NOT STARTED | Relay counts bytes; no RTT percentiles or bounded latency/jitter/bandwidth impairment |
-| Phase III-E resource control | PARTIAL | Preflight cache prune and admission exist; no live hard quota or concurrent-cleanup guard test |
+| Phase III-B remote worker evidence | IMPLEMENTED, HOST-VERIFIED (refusal paths; success NOT RUN) | `remote` refuses any probe without a pinned SHA-256 host key, strict checking and a trusted known_hosts file, before connecting; evidence class is `authenticated_ssh_transport_unauthenticated_rpc`; no sshd/phone here |
+| Phase III-C adaptive auto-placement | HOST-VERIFIED | `--auto-plan` derives a normalised split from probed usable capacity and feeds admission; `--assume-free-bytes` gives deterministic rejection (`admission rejected`, exit 5, and auto-placement rejection, exit 2) |
+| Phase III-D network latency lab | HOST-VERIFIED | `link-probe` reports nearest-rank p50/p90/p99; `--impair-latency-ms/-jitter-ms/-bandwidth-bps` run inside the relay; F32 fixture TTFT 26.90 ms clean vs 4848.39 ms at 100 ms delay |
+| Phase III-E resource control | HOST-VERIFIED | Exclusive cache cleanup lock with stale-lock recovery; `--cache-live-quota` pruned 36,864,000 B during a real-model run and held the bound at shutdown |
 | Phase III-F real-model integration | HOST-VERIFIED | Public TinyStories 15M Q4_0 GGUF, output identical on 1/2/3/4 workers, 2/3/4 measured traffic, 3x benchmark and real mid-decode disconnect failure; CI optional/download script |
 
 ## Phase I completion fix

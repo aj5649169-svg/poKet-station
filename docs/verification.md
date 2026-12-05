@@ -552,3 +552,62 @@ host-key assertions) and the Android ARM64 cross-build.
 - Workstreams B (authenticated remote worker evidence), C (auto-placement from
   probed capacity), D (latency/jitter lab) and E (live hard quota) are not
   implemented in this batch.
+
+## Phase III Workstreams B-E (2026-12-05)
+
+### B: authenticated remote probe
+
+`pocketstation remote` requires `--ssh-host-key SHA256:...` and a caller-supplied
+`--known-hosts`; it parses the target without a shell, starts the existing pinned
+tunnel, and only then probes RPC. `probe_over_tunnel` re-checks the pin flags and
+fingerprint shape before any connection, and labels the result
+`authenticated_ssh_transport_unauthenticated_rpc`.
+
+| Check | Result |
+|---|---|
+| `cargo test -p pocketstation-backend remote` | PASS: 3 tests, including refusal with an unreachable endpoint (authentication wins over connection error) |
+| `scripts/test-remote.sh` | PASS: missing pin, malformed pin and missing known_hosts all refuse with exit 2 before SSH starts |
+| Successful remote probe | NOT RUN: no sshd and no phone |
+
+### C: adaptive placement
+
+`--auto-plan` derives relative weights from probed usable capacity, normalised to
+the same scale as `--tensor-split`, then runs the existing admission and
+allocation checks. `--assume-free-bytes` is a documented testing seam.
+
+| Check | Result |
+|---|---|
+| Core auto-split tests | PASS: equal capacity, proportional capacity, reserve floor, worker-count bounds |
+| `scripts/test-placement.sh` | PASS: run and resident splits `[1.0, 1.0]`, constrained budget rejected (exit 5 through admission, exit 2 through auto placement), `--auto-plan --tensor-split` refused (exit 2) |
+
+### D: link lab
+
+`link-probe` summarises repeated read-only RPC round trips with nearest-rank
+percentiles. The relay accepts a bounded `LinkProfile` (per-chunk delay,
+deterministic jitter, bandwidth throttle).
+
+| Check | Result |
+|---|---|
+| Core latency tests | PASS: nearest-rank percentiles, small samples, empty input refused |
+| Relay impairment test | PASS: delayed relay preserves bytes and pays the delay in both directions |
+| `scripts/test-link-lab.sh` | PASS: 15-sample probe p50 0.56 ms / p99 1.64 ms; measured TTFT 26.90 ms clean vs 4848.39 ms with 100 ms impairment; impairment without `--measure-network` refused (exit 2) |
+
+### E: resource control
+
+Cleanup now takes an exclusive per-root lock (`create_new`, PID plus start ticks,
+stale-lock recovery), and `run --cache-live-quota` prunes spawned-worker caches
+while inference runs plus one final pass.
+
+| Check | Result |
+|---|---|
+| Cache lock tests | PASS: only one owner, stale lock recovered, live quota removes files that appear during the run and holds the bound |
+| `scripts/test-quota.sh` (stories15M F32) | PASS: removed 1 file / 36,864,000 B during the run; cache empty afterwards; flag without a cache root refused (exit 2) |
+| `cargo test --workspace --locked` | PASS: 96 tests (53 backend, 11 CLI, 32 core) |
+| Clippy/fmt | PASS (`-D warnings`) |
+
+### Not verified
+
+- Physical phones, Wi-Fi/carrier latency, Android runtime and a successful SSH
+  tunnel: NOT RUN. All measurements above are host loopback results.
+- The live quota is best effort: a cache file written between passes can exceed
+  the bound briefly, and upstream has no write-side quota.

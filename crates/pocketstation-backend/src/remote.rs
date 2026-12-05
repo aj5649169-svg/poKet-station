@@ -157,10 +157,16 @@ mod tests {
         // The endpoint is deliberately unreachable: an authentication refusal
         // must win over a connection error.
         let unreachable = Endpoint::parse("127.0.0.1:1").expect("endpoint");
-        let error =
-            probe_over_tunnel(&unreachable, &evidence(false, true, PIN), Duration::from_millis(50))
-                .expect_err("unpinned probe must be refused");
-        assert!(matches!(error, RemoteProbeError::UnauthenticatedTransport(_)));
+        let error = probe_over_tunnel(
+            &unreachable,
+            &evidence(false, true, PIN),
+            Duration::from_millis(50),
+        )
+        .expect_err("unpinned probe must be refused");
+        assert!(matches!(
+            error,
+            RemoteProbeError::UnauthenticatedTransport(_)
+        ));
 
         let error = probe_over_tunnel(
             &unreachable,
@@ -168,7 +174,10 @@ mod tests {
             Duration::from_millis(50),
         )
         .expect_err("lax host-key checking must be refused");
-        assert!(matches!(error, RemoteProbeError::UnauthenticatedTransport(_)));
+        assert!(matches!(
+            error,
+            RemoteProbeError::UnauthenticatedTransport(_)
+        ));
 
         for bad in ["", "MD5:abcd", "SHA256:", "SHA256:short"] {
             let error = probe_over_tunnel(

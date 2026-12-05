@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-
 use pocketstation_core::Endpoint;
 use serde::Serialize;
 
@@ -99,7 +98,6 @@ impl RpcProxy {
         self.stats.snapshot()
     }
 }
-
 
 /// Deterministic link impairment for the loopback relay.
 ///
@@ -391,9 +389,9 @@ fn copy_direction(
                     } else {
                         0
                     };
-                    if let Some(delay) = Duration::from_millis(profile.delay_ms).checked_add(
-                        Duration::from_millis(extra),
-                    ) {
+                    if let Some(delay) = Duration::from_millis(profile.delay_ms)
+                        .checked_add(Duration::from_millis(extra))
+                    {
                         thread::sleep(delay);
                     }
                 }
@@ -446,14 +444,14 @@ mod tests {
 
     #[test]
     fn impaired_relay_delays_without_changing_bytes() {
-        let (target, echo) = echo_server();
+        let (target, _echo) = echo_server();
         let profile = LinkProfile {
             delay_ms: 25,
             jitter_ms: 0,
             bandwidth_bytes_per_second: None,
         };
-        let proxies = RpcProxySet::start_with_profile(std::slice::from_ref(&target), profile)
-            .expect("proxy");
+        let proxies =
+            RpcProxySet::start_with_profile(std::slice::from_ref(&target), profile).expect("proxy");
         let local = proxies.endpoints().remove(0);
         let started = Instant::now();
         let mut stream = TcpStream::connect((local.host.as_str(), local.port)).expect("connect");

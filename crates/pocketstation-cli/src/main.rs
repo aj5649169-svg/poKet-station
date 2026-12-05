@@ -241,6 +241,9 @@ struct RunArgs {
     /// Testing seam: override every worker's probed free bytes with SIZE.
     #[arg(long, value_name = "SIZE")]
     assume_free_bytes: Option<String>,
+    /// Prune the worker caches to --cache-max-bytes while the run is active.
+    #[arg(long)]
+    cache_live_quota: bool,
     /// Lab: add this much delay to every relayed chunk (requires --measure-network).
     #[arg(long, default_value_t = 0)]
     impair_latency_ms: u64,

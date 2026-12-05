@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pocketstation_backend::cache::{clear_cache, inspect_cache, prune_cache};
+use pocketstation_backend::cache::{clear_cache, inspect_cache, prune_cache, LiveQuota};
 use pocketstation_backend::journal::{
     clean_incomplete_cache, snapshot_cache, SessionJournal, SessionRecord, JOURNAL_SCHEMA,
     STATUS_COMPLETED, STATUS_STARTED,
 };
+use pocketstation_backend::network::LinkProfile;
 use pocketstation_backend::remote::probe_over_tunnel;
 use pocketstation_backend::resident::{ResidentConfig, ResidentSession};
-use pocketstation_backend::network::LinkProfile;
 use pocketstation_backend::{
     escape_bytes, hostinfo, new_session_id, probe_rpc, run_inference, sha256_file, BackendError,
     BackendPaths, ExecutorMetric, InferenceRequest, PhaseRecord, RpcCapabilities, RpcProbeError,
@@ -854,6 +854,7 @@ struct RunConfig {
     impair_latency_ms: u64,
     impair_jitter_ms: u64,
     impair_bandwidth_bps: Option<u64>,
+    cache_live_quota: bool,
 }
 
 impl From<&RunArgs> for RunConfig {
@@ -882,6 +883,7 @@ impl From<&RunArgs> for RunConfig {
             impair_latency_ms: args.impair_latency_ms,
             impair_jitter_ms: args.impair_jitter_ms,
             impair_bandwidth_bps: args.impair_bandwidth_bps,
+            cache_live_quota: args.cache_live_quota,
         }
     }
 }
@@ -912,6 +914,7 @@ impl From<&BenchmarkArgs> for RunConfig {
             impair_latency_ms: 0,
             impair_jitter_ms: 0,
             impair_bandwidth_bps: None,
+            cache_live_quota: false,
         }
     }
 }
@@ -1237,16 +1240,14 @@ fn build_admission(
     })
 }
 
-
 /// Per-worker free bytes as the probe reported them, summed over devices.
 fn worker_capacities(capabilities: &[RpcCapabilities]) -> Vec<u64> {
     capabilities
         .iter()
         .map(|capability| {
-            capability
-                .devices
-                .iter()
-                .fold(0u64, |total, device| total.saturating_add(device.free_bytes))
+            capability.devices.iter().fold(0u64, |total, device| {
+                total.saturating_add(device.free_bytes)
+            })
         })
         .collect()
 }
@@ -1285,10 +1286,12 @@ fn resolve_split(
             "--auto-plan derives the split from probed capacity; do not also pass --tensor-split",
         ));
     }
-    auto_split(&worker_capacities(capabilities), ADMISSION_WORKER_RESERVE_BYTES)
-        .map_err(|error| CommandError::usage(format!("auto placement failed: {error}")))
+    auto_split(
+        &worker_capacities(capabilities),
+        ADMISSION_WORKER_RESERVE_BYTES,
+    )
+    .map_err(|error| CommandError::usage(format!("auto placement failed: {error}")))
 }
-
 
 /// Resolve the lab impairment profile, refusing impairment without the relay
 /// that measures it.
@@ -1341,6 +1344,11 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         .as_deref()
         .map(parse_size)
         .transpose()?;
+    if config.cache_live_quota && (cache_root.is_none() || cache_max_bytes.is_none()) {
+        return Err(CommandError::usage(
+            "--cache-live-quota requires --cache-dir and --cache-max-bytes",
+        ));
+    }
     let worker_cache = cache_root.as_ref().map(|root| WorkerCache {
         root: root.clone(),
         max_bytes: cache_max_bytes,
@@ -1495,6 +1503,20 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         phase_sync: config.measure_network,
     };
 
+    let live_quotas: Vec<LiveQuota> = if config.cache_live_quota {
+        cache_roots
+            .iter()
+            .map(|root| {
+                LiveQuota::start(
+                    root.clone(),
+                    cache_max_bytes.unwrap_or(0),
+                    Duration::from_millis(200),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let output = match run_inference(&backend, &request) {
         Ok(output) => output,
         Err(error) => {
@@ -1598,6 +1620,10 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
     if let Some(mut workers) = workers.take() {
         workers.terminate_all();
     }
+    let live_removed: (u64, u64) = live_quotas.into_iter().fold((0, 0), |total, quota| {
+        let (files, bytes) = quota.stop();
+        (total.0.saturating_add(files), total.1.saturating_add(bytes))
+    });
 
     if admission.enforced {
         if let Some(worker) = worker_reports
@@ -1686,6 +1712,14 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
                 } else {
                     "Network traffic was not measured; pass --measure-network to count RPC payload bytes.".to_owned()
                 },
+                if config.cache_live_quota {
+                    format!(
+                        "A live cache quota removed {} file(s) / {} bytes while the run was active; it is best effort, not an upstream write quota.",
+                        live_removed.0, live_removed.1
+                    )
+                } else {
+                    "Cache pruning was preflight only; pass --cache-live-quota to bound worker caches during the run.".to_owned()
+                },
                 if compute_verified {
                     "Each spawned worker logged at least one GRAPH_COMPUTE command.".to_owned()
                 } else {
@@ -1731,6 +1765,7 @@ impl From<&ResidentArgs> for RunConfig {
             impair_latency_ms: args.impair_latency_ms,
             impair_jitter_ms: args.impair_jitter_ms,
             impair_bandwidth_bps: args.impair_bandwidth_bps,
+            cache_live_quota: false,
         }
     }
 }
@@ -2274,7 +2309,6 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
     Ok(())
 }
 
-
 /// Probe a remote worker through a pinned SSH tunnel.
 ///
 /// The RPC channel has no authentication. The probe is therefore refused
@@ -2294,8 +2328,7 @@ pub fn remote(options: &CliOptions, args: RemoteArgs) -> Result<(), CommandError
     let mut tunnel_options = TunnelOptions::new(args.known_hosts.clone(), pin);
     tunnel_options.identity_file = args.identity.clone();
     tunnel_options.remote_port = args.remote_port;
-    tunnel_options.connect_timeout =
-        Duration::from_millis(args.timeout_ms.clamp(1_000, 30_000));
+    tunnel_options.connect_timeout = Duration::from_millis(args.timeout_ms.clamp(1_000, 30_000));
 
     let mut tunnel =
         SshTunnel::start(&target, &tunnel_options, &options.cancelled).map_err(map_tunnel)?;
@@ -2354,7 +2387,6 @@ pub fn remote(options: &CliOptions, args: RemoteArgs) -> Result<(), CommandError
     Ok(())
 }
 
-
 /// Measure round-trip latency percentiles with repeated read-only RPC probes.
 ///
 /// Each sample is a complete HELLO + device-memory exchange, so it includes
@@ -2375,7 +2407,9 @@ pub fn link_probe(options: &CliOptions, args: LinkProbeArgs) -> Result<(), Comma
         for _ in 0..args.samples {
             let started = Instant::now();
             match probe_rpc(&endpoint, timeout) {
-                Ok(_) => samples.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)),
+                Ok(_) => {
+                    samples.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX))
+                }
                 Err(error) => last_error = error.to_string(),
             }
         }
@@ -2813,6 +2847,7 @@ mod tests {
             impair_latency_ms: 0,
             impair_jitter_ms: 0,
             impair_bandwidth_bps: None,
+            cache_live_quota: false,
         }
     }
 

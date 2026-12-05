@@ -6,8 +6,12 @@
 //! whose names are exactly 16 hexadecimal characters, never follows symlinks,
 //! and leaves every other entry untouched.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -22,6 +26,151 @@ pub enum CacheError {
         #[source]
         source: std::io::Error,
     },
+    #[error("another controller holds the cache cleanup lock at {0}")]
+    Busy(PathBuf),
+}
+
+const LOCK_NAME: &str = ".pocketstation-cleanup.lock";
+
+/// Exclusive cleanup ownership for one cache root.
+///
+/// Upstream appends cache files while inference runs, and the controller prunes
+/// them. Two controllers pruning the same root can delete each other's newest
+/// file; the lock makes ownership explicit. It is advisory between
+/// Pocket Station processes only.
+pub struct CacheLock {
+    path: PathBuf,
+}
+
+pub enum LockAttempt {
+    Acquired(CacheLock),
+    Busy,
+}
+
+impl CacheLock {
+    /// Try to take the lock without creating the cache directory. A missing
+    /// `rpc` directory has nothing to clean and yields `Busy`-free absence.
+    pub fn try_acquire(root: &Path) -> Result<LockAttempt, CacheError> {
+        let rpc_dir = root.join("rpc");
+        if !rpc_dir.is_dir() {
+            return Ok(LockAttempt::Busy);
+        }
+        let path = rpc_dir.join(LOCK_NAME);
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let pid = std::process::id();
+                    let ticks = crate::hostinfo::process_start_ticks(pid).unwrap_or(0);
+                    let _ = writeln!(file, "{pid} {ticks}");
+                    return Ok(LockAttempt::Acquired(Self { path }));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !lock_is_stale(&path) {
+                        return Ok(LockAttempt::Busy);
+                    }
+                    // A crashed controller left its lock behind; remove and retry once.
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(source) => {
+                    return Err(CacheError::Io {
+                        path: path.clone(),
+                        source,
+                    })
+                }
+            }
+        }
+        Ok(LockAttempt::Busy)
+    }
+}
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn lock_is_stale(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        // An unreadable lock cannot prove ownership; treat it as live.
+        return false;
+    };
+    let mut fields = text.split_whitespace();
+    let pid = fields.next().and_then(|value| value.parse::<u32>().ok());
+    let ticks = fields.next().and_then(|value| value.parse::<u64>().ok());
+    match (pid, ticks) {
+        (Some(pid), Some(ticks)) => crate::hostinfo::process_start_ticks(pid) != Some(ticks),
+        _ => true,
+    }
+}
+
+/// Live cache bound: periodically prune the root to `max_bytes` while a run is
+/// active. This is best effort, not an upstream quota: llama.cpp may write a
+/// file between passes, and a file being written is indistinguishable from a
+/// stale one. It never touches non-cache entries.
+pub struct LiveQuota {
+    root: PathBuf,
+    max_bytes: u64,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<(u64, u64)>>,
+}
+
+impl LiveQuota {
+    pub fn start(root: PathBuf, max_bytes: u64, interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread_root = root.clone();
+        let handle = thread::spawn(move || {
+            let mut removed_files = 0u64;
+            let mut removed_bytes = 0u64;
+            while !thread_stop.load(Ordering::Relaxed) {
+                if let Ok(LockAttempt::Acquired(_lock)) = CacheLock::try_acquire(&thread_root) {
+                    if let Ok(cleanup) = cleanup(&thread_root, max_bytes) {
+                        removed_files = removed_files.saturating_add(cleanup.removed_files);
+                        removed_bytes = removed_bytes.saturating_add(cleanup.removed_bytes);
+                    }
+                }
+                thread::sleep(interval);
+            }
+            (removed_files, removed_bytes)
+        });
+        Self {
+            root,
+            max_bytes,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// Stop the worker, take one final pass so the bound holds at shutdown, and
+    /// return how many cache files and bytes were removed.
+    pub fn stop(mut self) -> (u64, u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        let (mut files, mut bytes) = self
+            .handle
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or((0, 0));
+        if let Ok(LockAttempt::Acquired(_lock)) = CacheLock::try_acquire(&self.root) {
+            if let Ok(cleanup) = cleanup(&self.root, self.max_bytes) {
+                files = files.saturating_add(cleanup.removed_files);
+                bytes = bytes.saturating_add(cleanup.removed_bytes);
+            }
+        }
+        (files, bytes)
+    }
+}
+
+impl Drop for LiveQuota {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,14 +313,26 @@ pub fn remove_cache_file(root: &Path, name: &str) -> Result<bool, CacheError> {
 
 /// Remove only regular files whose names are exactly 16 hexadecimal digits.
 pub fn clear_cache(root: &Path) -> Result<CacheCleanup, CacheError> {
-    cleanup(root, 0)
+    match CacheLock::try_acquire(root)? {
+        LockAttempt::Acquired(_lock) => cleanup(root, 0),
+        LockAttempt::Busy if root.join("rpc").is_dir() => {
+            Err(CacheError::Busy(root.join("rpc").join(LOCK_NAME)))
+        }
+        LockAttempt::Busy => cleanup(root, 0),
+    }
 }
 
 /// Remove oldest eligible cache files until the remaining size is at most
 /// `max_bytes`. This is a preflight bound, not a live quota: upstream may write
 /// more data while an inference process is running.
 pub fn prune_cache(root: &Path, max_bytes: u64) -> Result<CacheCleanup, CacheError> {
-    cleanup(root, max_bytes)
+    match CacheLock::try_acquire(root)? {
+        LockAttempt::Acquired(_lock) => cleanup(root, max_bytes),
+        LockAttempt::Busy if root.join("rpc").is_dir() => {
+            Err(CacheError::Busy(root.join("rpc").join(LOCK_NAME)))
+        }
+        LockAttempt::Busy => cleanup(root, max_bytes),
+    }
 }
 
 fn cleanup(root: &Path, max_bytes: u64) -> Result<CacheCleanup, CacheError> {
@@ -361,5 +522,75 @@ mod tests {
         assert!(!is_cache_name("0123456789abcde"));
         assert!(!is_cache_name("0123456789abcdef0"));
         assert!(!is_cache_name("0123456789abcdeg"));
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "pocketstation-lock-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(root.join("rpc")).expect("cache root");
+        root
+    }
+
+    fn write_cache_file(root: &Path, name: &str, bytes: usize) {
+        std::fs::write(root.join("rpc").join(name), vec![7u8; bytes]).expect("cache file");
+    }
+
+    #[test]
+    fn only_one_cleanup_owner_at_a_time() {
+        let root = scratch("exclusive");
+        let first = CacheLock::try_acquire(&root).expect("lock");
+        assert!(matches!(first, LockAttempt::Acquired(_)));
+        assert!(matches!(
+            CacheLock::try_acquire(&root).expect("second attempt"),
+            LockAttempt::Busy
+        ));
+        drop(first);
+        assert!(matches!(
+            CacheLock::try_acquire(&root).expect("after release"),
+            LockAttempt::Acquired(_)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_lock_from_a_dead_process_is_recovered() {
+        let root = scratch("stale");
+        // A PID that cannot be running, with a matching start-ticks value.
+        std::fs::write(root.join("rpc").join(LOCK_NAME), "4294967294 1\n").expect("stale lock");
+        assert!(matches!(
+            CacheLock::try_acquire(&root).expect("recover"),
+            LockAttempt::Acquired(_)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_quota_prunes_files_that_appear_during_the_run() {
+        let root = scratch("live");
+        write_cache_file(&root, &"a".repeat(16), 64 * 1024);
+        let quota = LiveQuota::start(root.clone(), 8 * 1024, Duration::from_millis(20));
+        write_cache_file(&root, &"b".repeat(16), 64 * 1024);
+        std::thread::sleep(Duration::from_millis(250));
+        let (files, bytes) = quota.stop();
+        assert!(files >= 1, "live quota removed no file");
+        assert!(bytes >= 64 * 1024, "live quota removed too few bytes");
+        let stats = inspect_cache(&root).expect("stats");
+        assert!(
+            stats.bytes <= 8 * 1024,
+            "cache still holds {} bytes",
+            stats.bytes
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

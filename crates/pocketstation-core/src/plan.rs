@@ -478,7 +478,6 @@ pub fn plan(input: &PlanInput) -> Result<Plan, PlanError> {
     })
 }
 
-
 #[cfg(test)]
 mod auto_split_tests {
     use super::*;
@@ -499,7 +498,10 @@ mod auto_split_tests {
         let weights = auto_split(&[6 << 30, 2 << 30], RESERVE).expect("split");
         assert!(weights[0] > weights[1]);
         let total: f32 = weights.iter().sum();
-        assert!((total - 2.0).abs() < 1e-4, "weights not normalised: {total}");
+        assert!(
+            (total - 2.0).abs() < 1e-4,
+            "weights not normalised: {total}"
+        );
         let ratio = weights[0] / weights[1];
         let expected = (6u64 << 30).saturating_sub(RESERVE) as f32
             / (2u64 << 30).saturating_sub(RESERVE) as f32;
