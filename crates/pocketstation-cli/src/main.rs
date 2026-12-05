@@ -50,6 +50,8 @@ enum Command {
     Resident(ResidentArgs),
     /// Probe a remote worker through a pinned, strict SSH tunnel.
     Remote(RemoteArgs),
+    /// Measure round-trip latency percentiles against workers.
+    LinkProbe(LinkProbeArgs),
     /// Repeat a distributed run and report median timings.
     Benchmark(BenchmarkArgs),
     /// Inspect, prune or clear the pinned RPC server's tensor cache.
@@ -239,6 +241,15 @@ struct RunArgs {
     /// Testing seam: override every worker's probed free bytes with SIZE.
     #[arg(long, value_name = "SIZE")]
     assume_free_bytes: Option<String>,
+    /// Lab: add this much delay to every relayed chunk (requires --measure-network).
+    #[arg(long, default_value_t = 0)]
+    impair_latency_ms: u64,
+    /// Lab: deterministic jitter added on top of the delay.
+    #[arg(long, default_value_t = 0)]
+    impair_jitter_ms: u64,
+    /// Lab: throttle each relay direction to this many bytes per second.
+    #[arg(long)]
+    impair_bandwidth_bps: Option<u64>,
 
     #[arg(long, default_value_t = 180)]
     timeout: u64,
@@ -304,6 +315,15 @@ struct ResidentArgs {
     /// Testing seam: override every worker's probed free bytes with SIZE.
     #[arg(long, value_name = "SIZE")]
     assume_free_bytes: Option<String>,
+    /// Lab: add this much delay to every relayed chunk (requires --measure-network).
+    #[arg(long, default_value_t = 0)]
+    impair_latency_ms: u64,
+    /// Lab: deterministic jitter added on top of the delay.
+    #[arg(long, default_value_t = 0)]
+    impair_jitter_ms: u64,
+    /// Lab: throttle each relay direction to this many bytes per second.
+    #[arg(long)]
+    impair_bandwidth_bps: Option<u64>,
 
     /// Deadline for one request round trip.
     #[arg(long, default_value_t = 180)]
@@ -343,6 +363,18 @@ struct RemoteArgs {
     #[arg(long, default_value_t = 50052)]
     remote_port: u16,
     #[arg(long, default_value_t = 5000)]
+    timeout_ms: u64,
+}
+
+#[derive(Debug, clap::Args)]
+struct LinkProbeArgs {
+    /// Worker endpoint as HOST:PORT (repeatable).
+    #[arg(long = "worker")]
+    workers: Vec<String>,
+    /// Number of read-only RPC probes per worker.
+    #[arg(long, default_value_t = 20)]
+    samples: usize,
+    #[arg(long, default_value_t = 1000)]
     timeout_ms: u64,
 }
 
@@ -413,6 +445,7 @@ fn main() -> ExitCode {
         Command::Run(args) => commands::run(&options, args),
         Command::Resident(args) => commands::resident(&options, args),
         Command::Remote(args) => commands::remote(&options, args),
+        Command::LinkProbe(args) => commands::link_probe(&options, args),
         Command::Benchmark(args) => commands::benchmark(&options, args),
         Command::Cache(args) => commands::cache(&options, args),
         Command::Sessions(args) => commands::sessions(&options, args),

@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+
 use pocketstation_core::Endpoint;
 use serde::Serialize;
 
@@ -99,6 +100,27 @@ impl RpcProxy {
     }
 }
 
+
+/// Deterministic link impairment for the loopback relay.
+///
+/// This is a lab instrument: it adds a fixed per-chunk delay, a bounded
+/// deterministic jitter and optional bandwidth throttling so RPC behaviour can
+/// be observed under conditions worse than loopback. It is not a network
+/// emulator, it does not touch other traffic, and its measurements are host
+/// loopback results, not Wi-Fi or phone results.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LinkProfile {
+    pub delay_ms: u64,
+    pub jitter_ms: u64,
+    pub bandwidth_bytes_per_second: Option<u64>,
+}
+
+impl LinkProfile {
+    pub fn is_identity(&self) -> bool {
+        self.delay_ms == 0 && self.jitter_ms == 0 && self.bandwidth_bytes_per_second.is_none()
+    }
+}
+
 /// All proxies belong to one inference run. Dropping the set stops the accept
 /// loops and shuts down active relay sockets so threads cannot outlive it.
 pub struct RpcProxySet {
@@ -109,6 +131,7 @@ pub struct RpcProxySet {
 
 struct ProxyShared {
     target: Endpoint,
+    profile: LinkProfile,
     stats: Arc<ProxyStats>,
     stop: Arc<AtomicBool>,
     connections: Mutex<Vec<JoinHandle<()>>>,
@@ -118,13 +141,21 @@ struct ProxyShared {
 
 impl RpcProxySet {
     pub fn start(targets: &[Endpoint]) -> Result<Self, BackendError> {
+        Self::start_with_profile(targets, LinkProfile::default())
+    }
+
+    /// Start byte-counting relays with an optional bounded impairment.
+    pub fn start_with_profile(
+        targets: &[Endpoint],
+        profile: LinkProfile,
+    ) -> Result<Self, BackendError> {
         let mut set = Self {
             proxies: Vec::with_capacity(targets.len()),
             shared: Vec::with_capacity(targets.len()),
             accept_threads: Vec::with_capacity(targets.len()),
         };
         for target in targets {
-            match start_proxy(target) {
+            match start_proxy(target, profile.clone()) {
                 Ok((proxy, shared, thread)) => {
                     set.proxies.push(proxy);
                     set.shared.push(shared);
@@ -187,6 +218,7 @@ impl Drop for RpcProxySet {
 
 fn start_proxy(
     target: &Endpoint,
+    profile: LinkProfile,
 ) -> Result<(RpcProxy, Arc<ProxyShared>, JoinHandle<()>), BackendError> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|source| BackendError::Io {
         path: PathBuf::from("127.0.0.1:0"),
@@ -212,6 +244,7 @@ fn start_proxy(
     let stats = Arc::new(ProxyStats::default());
     let shared = Arc::new(ProxyShared {
         target: target.clone(),
+        profile,
         stats: stats.clone(),
         stop: Arc::new(AtomicBool::new(false)),
         connections: Mutex::new(Vec::new()),
@@ -294,10 +327,27 @@ fn relay_connection(downstream: TcpStream, shared: Arc<ProxyShared>) {
     };
     let tx_stats = shared.stats.clone();
     let tx_stop = shared.stop.clone();
+    let tx_profile = shared.profile.clone();
+    let tx_jitter = Arc::new(AtomicU64::new(0));
+    let rx_jitter = tx_jitter.clone();
     let tx = thread::spawn(move || {
-        copy_direction(down_read, up_write, &tx_stats.tx_bytes, &tx_stop);
+        copy_direction(
+            down_read,
+            up_write,
+            &tx_stats.tx_bytes,
+            &tx_stop,
+            &tx_profile,
+            &tx_jitter,
+        );
     });
-    copy_direction(upstream, downstream, &shared.stats.rx_bytes, &shared.stop);
+    copy_direction(
+        upstream,
+        downstream,
+        &shared.stats.rx_bytes,
+        &shared.stop,
+        &shared.profile,
+        &rx_jitter,
+    );
     let _ = tx.join();
 }
 
@@ -324,16 +374,40 @@ fn copy_direction(
     mut writer: TcpStream,
     counter: &AtomicU64,
     stop: &AtomicBool,
+    profile: &LinkProfile,
+    jitter: &AtomicU64,
 ) {
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let started = Instant::now();
+    let mut forwarded = 0u64;
     while !stop.load(Ordering::Relaxed) {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
+                if profile.delay_ms > 0 || profile.jitter_ms > 0 {
+                    let spread = profile.jitter_ms.saturating_mul(2).saturating_add(1);
+                    let extra = if profile.jitter_ms > 0 {
+                        jitter.fetch_add(1, Ordering::Relaxed) % spread
+                    } else {
+                        0
+                    };
+                    if let Some(delay) = Duration::from_millis(profile.delay_ms).checked_add(
+                        Duration::from_millis(extra),
+                    ) {
+                        thread::sleep(delay);
+                    }
+                }
                 if writer.write_all(&buffer[..read]).is_err() {
                     break;
                 }
                 counter.fetch_add(read as u64, Ordering::Relaxed);
+                forwarded = forwarded.saturating_add(read as u64);
+                if let Some(rate) = profile.bandwidth_bytes_per_second.filter(|rate| *rate > 0) {
+                    let expected = Duration::from_secs_f64(forwarded as f64 / rate as f64);
+                    if let Some(remaining) = expected.checked_sub(started.elapsed()) {
+                        thread::sleep(remaining);
+                    }
+                }
             }
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
@@ -368,6 +442,31 @@ mod tests {
             }
         });
         (endpoint, handle)
+    }
+
+    #[test]
+    fn impaired_relay_delays_without_changing_bytes() {
+        let (target, echo) = echo_server();
+        let profile = LinkProfile {
+            delay_ms: 25,
+            jitter_ms: 0,
+            bandwidth_bytes_per_second: None,
+        };
+        let proxies = RpcProxySet::start_with_profile(std::slice::from_ref(&target), profile)
+            .expect("proxy");
+        let local = proxies.endpoints().remove(0);
+        let started = Instant::now();
+        let mut stream = TcpStream::connect((local.host.as_str(), local.port)).expect("connect");
+        stream.write_all(b"ping").expect("write");
+        let mut buffer = [0u8; 4];
+        stream.read_exact(&mut buffer).expect("read");
+        assert_eq!(&buffer, b"ping");
+        // Delay applies in each direction, so a round trip pays it twice.
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "impairment delay not applied: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

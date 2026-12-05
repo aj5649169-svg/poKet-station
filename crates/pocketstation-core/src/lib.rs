@@ -3,6 +3,7 @@
 
 pub mod endpoint;
 pub mod gguf;
+pub mod latency;
 pub mod metrics;
 pub mod plan;
 

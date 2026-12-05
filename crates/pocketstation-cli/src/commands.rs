@@ -14,6 +14,7 @@ use pocketstation_backend::journal::{
 };
 use pocketstation_backend::remote::probe_over_tunnel;
 use pocketstation_backend::resident::{ResidentConfig, ResidentSession};
+use pocketstation_backend::network::LinkProfile;
 use pocketstation_backend::{
     escape_bytes, hostinfo, new_session_id, probe_rpc, run_inference, sha256_file, BackendError,
     BackendPaths, ExecutorMetric, InferenceRequest, PhaseRecord, RpcCapabilities, RpcProbeError,
@@ -22,6 +23,7 @@ use pocketstation_backend::{
 use pocketstation_backend::{
     validate_fingerprint, SshTarget, SshTunnel, TunnelError, TunnelOptions, WorkerCache,
 };
+use pocketstation_core::latency::summarize;
 use pocketstation_core::metrics::parse_backend_evidence;
 use pocketstation_core::plan::{auto_split, plan as build_plan, MAX_WORKERS};
 use pocketstation_core::{Endpoint, GgufModel, ModelSummary, NodeBudget, PlanConfig, PlanInput};
@@ -33,8 +35,9 @@ use crate::report::{
     ResidentRequestReport, RunReport, VerificationReport, WorkerNetworkReport, WorkerReport,
 };
 use crate::{
-    BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, PlanArgs, RemoteArgs,
-    ResidentArgs, RunArgs, SessionsAction, SessionsArgs, StatusArgs, TunnelArgs, WorkerArgs,
+    BaselineArgs, BenchmarkArgs, CacheAction, CacheArgs, CommandError, LinkProbeArgs, PlanArgs,
+    RemoteArgs, ResidentArgs, RunArgs, SessionsAction, SessionsArgs, StatusArgs, TunnelArgs,
+    WorkerArgs,
 };
 
 pub struct CliOptions {
@@ -848,6 +851,9 @@ struct RunConfig {
     session_dir: Option<PathBuf>,
     auto_plan: bool,
     assume_free_bytes: Option<String>,
+    impair_latency_ms: u64,
+    impair_jitter_ms: u64,
+    impair_bandwidth_bps: Option<u64>,
 }
 
 impl From<&RunArgs> for RunConfig {
@@ -873,6 +879,9 @@ impl From<&RunArgs> for RunConfig {
             session_dir: args.session_dir.clone(),
             auto_plan: args.auto_plan,
             assume_free_bytes: args.assume_free_bytes.clone(),
+            impair_latency_ms: args.impair_latency_ms,
+            impair_jitter_ms: args.impair_jitter_ms,
+            impair_bandwidth_bps: args.impair_bandwidth_bps,
         }
     }
 }
@@ -900,6 +909,9 @@ impl From<&BenchmarkArgs> for RunConfig {
             session_dir: args.session_dir.clone(),
             auto_plan: false,
             assume_free_bytes: None,
+            impair_latency_ms: 0,
+            impair_jitter_ms: 0,
+            impair_bandwidth_bps: None,
         }
     }
 }
@@ -1277,6 +1289,35 @@ fn resolve_split(
         .map_err(|error| CommandError::usage(format!("auto placement failed: {error}")))
 }
 
+
+/// Resolve the lab impairment profile, refusing impairment without the relay
+/// that measures it.
+fn link_profile(config: &RunConfig) -> Result<LinkProfile, CommandError> {
+    if config.impair_jitter_ms > 5_000 || config.impair_latency_ms > 5_000 {
+        return Err(CommandError::usage(
+            "impairment delay and jitter must be at most 5000 ms",
+        ));
+    }
+    if let Some(rate) = config.impair_bandwidth_bps {
+        if rate < 1024 {
+            return Err(CommandError::usage(
+                "impairment bandwidth must be at least 1024 bytes per second",
+            ));
+        }
+    }
+    let profile = LinkProfile {
+        delay_ms: config.impair_latency_ms,
+        jitter_ms: config.impair_jitter_ms,
+        bandwidth_bytes_per_second: config.impair_bandwidth_bps,
+    };
+    if !profile.is_identity() && !config.measure_network {
+        return Err(CommandError::usage(
+            "--impair-* requires --measure-network: the impairment runs inside the byte relay",
+        ));
+    }
+    Ok(profile)
+}
+
 fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, CommandError> {
     let backend = backend(options)?;
     let (summary, model_report) = load_model(&config.model)?;
@@ -1362,8 +1403,9 @@ fn run_once(options: &CliOptions, config: &RunConfig) -> Result<RunReport, Comma
         }
     }
     let admission = admission_plan.into_report(config.skip_admission);
+    let profile = link_profile(config)?;
     let proxy_set = if config.measure_network {
-        Some(RpcProxySet::start(&endpoints).map_err(map_backend)?)
+        Some(RpcProxySet::start_with_profile(&endpoints, profile).map_err(map_backend)?)
     } else {
         None
     };
@@ -1686,6 +1728,9 @@ impl From<&ResidentArgs> for RunConfig {
             session_dir: args.session_dir.clone(),
             auto_plan: args.auto_plan,
             assume_free_bytes: args.assume_free_bytes.clone(),
+            impair_latency_ms: args.impair_latency_ms,
+            impair_jitter_ms: args.impair_jitter_ms,
+            impair_bandwidth_bps: args.impair_bandwidth_bps,
         }
     }
 }
@@ -1826,8 +1871,9 @@ pub fn resident(options: &CliOptions, args: ResidentArgs) -> Result<(), CommandE
         }
     }
     let admission = admission_plan.into_report(config.skip_admission);
+    let profile = link_profile(&config)?;
     let proxy_set = if config.measure_network {
-        Some(RpcProxySet::start(&endpoints).map_err(map_backend)?)
+        Some(RpcProxySet::start_with_profile(&endpoints, profile).map_err(map_backend)?)
     } else {
         None
     };
@@ -2308,6 +2354,85 @@ pub fn remote(options: &CliOptions, args: RemoteArgs) -> Result<(), CommandError
     Ok(())
 }
 
+
+/// Measure round-trip latency percentiles with repeated read-only RPC probes.
+///
+/// Each sample is a complete HELLO + device-memory exchange, so it includes
+/// connection setup and protocol work rather than ICMP-like wire time. Values
+/// are host measurements against the endpoints given; they are not phone,
+/// Wi-Fi or carrier latency.
+pub fn link_probe(options: &CliOptions, args: LinkProbeArgs) -> Result<(), CommandError> {
+    if args.samples == 0 || args.samples > 1000 {
+        return Err(CommandError::usage("--samples must be in 1..=1000"));
+    }
+    let endpoints = parse_endpoints(&args.workers)?;
+    let timeout = Duration::from_millis(args.timeout_ms.clamp(50, 30_000));
+    let mut reports = Vec::with_capacity(endpoints.len());
+    let mut failed = Vec::new();
+    for endpoint in endpoints {
+        let mut samples = Vec::with_capacity(args.samples);
+        let mut last_error = String::new();
+        for _ in 0..args.samples {
+            let started = Instant::now();
+            match probe_rpc(&endpoint, timeout) {
+                Ok(_) => samples.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)),
+                Err(error) => last_error = error.to_string(),
+            }
+        }
+        match summarize(&samples) {
+            Some(summary) => reports.push(serde_json::json!({
+                "endpoint": endpoint.to_string(),
+                "summary": summary,
+                "probe": "HELLO + device memory round trip",
+                "note": "host measurement; not phone, Wi-Fi or carrier latency",
+            })),
+            None => {
+                failed.push(endpoint.to_string());
+                reports.push(serde_json::json!({
+                    "endpoint": endpoint.to_string(),
+                    "summary": null,
+                    "error": last_error,
+                }));
+            }
+        }
+    }
+    if options.json {
+        let encoded = serde_json::to_string_pretty(&reports)
+            .map_err(|error| CommandError::runtime(format!("failed to encode report: {error}")))?;
+        println!("{encoded}");
+    } else {
+        for report in &reports {
+            if let Some(summary) = report.get("summary").filter(|value| !value.is_null()) {
+                println!(
+                    "{}: p50={:.2} ms p90={:.2} ms p99={:.2} ms min={:.2} max={:.2} ({} samples)",
+                    report["endpoint"].as_str().unwrap_or("?"),
+                    summary["p50_us"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    summary["p90_us"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    summary["p99_us"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    summary["min_us"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    summary["max_us"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    summary["samples"].as_u64().unwrap_or(0)
+                );
+            } else {
+                println!(
+                    "{}: unreachable ({})",
+                    report["endpoint"].as_str().unwrap_or("?"),
+                    report["error"].as_str().unwrap_or("probe failed")
+                );
+            }
+        }
+        println!("note: host loopback measurements; not phone, Wi-Fi or carrier latency");
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(CommandError::runtime(format!(
+            "link probe failed for {}",
+            failed.join(", ")
+        )))
+    }
+}
+
 pub fn baseline(options: &CliOptions, args: BaselineArgs) -> Result<(), CommandError> {
     let backend = backend(options)?;
     let (_, model_report) = load_model(&args.model)?;
@@ -2685,6 +2810,9 @@ mod tests {
             session_dir: None,
             auto_plan: false,
             assume_free_bytes: None,
+            impair_latency_ms: 0,
+            impair_jitter_ms: 0,
+            impair_bandwidth_bps: None,
         }
     }
 
