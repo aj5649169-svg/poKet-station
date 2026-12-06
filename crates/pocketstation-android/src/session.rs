@@ -596,10 +596,6 @@ mod tests {
             if let Some(message) = &self.fail {
                 return Err(EngineError::with_code(5, message.clone()));
             }
-            if let Some(gate) = &self.gate {
-                gate.mark_started();
-                gate.wait_released();
-            }
             let mut emitted = 0u32;
             for token in &self.tokens {
                 if emitted >= max_tokens {
@@ -624,6 +620,14 @@ mod tests {
                     });
                 }
                 emitted += 1;
+                if emitted == 1 {
+                    if let Some(gate) = &self.gate {
+                        // Hold the request in flight so tests can act while it
+                        // is generating without racing the token loop.
+                        gate.mark_started();
+                        gate.wait_released();
+                    }
+                }
             }
             Ok(GenOutcome {
                 metrics: GenMetrics {
@@ -786,23 +790,26 @@ mod tests {
 
     #[test]
     fn cancellation_reports_cancelled_and_resets() {
+        let gate = Gate::new();
         let resets = Arc::new(AtomicUsize::new(0));
         let factory: Box<dyn EngineFactory> = Box::new(FakeFactory {
             tokens: vec!["one".to_owned(); 64],
-            gate: None,
+            gate: Some(gate.clone()),
             resets: resets.clone(),
             fail: None,
         });
         let session = Session::start(config(), factory).expect("start");
         wait_ready(&session);
         let request = session.generate(b"hello", 64).expect("generate");
-        // Wait for the first token, then cancel. The fake checks the flag
-        // before each token, so the request ends promptly.
+        // The fake emits one token and then blocks until released, so the
+        // cancel below is guaranteed to arrive while the request is in flight.
         match session.poll(Duration::from_secs(5)) {
             Poll::Event(Event::Token { .. }) => {}
             other => panic!("expected a token, got {other:?}"),
         }
+        gate.wait_started();
         session.cancel(request);
+        gate.release();
         let (_text, done) = collect_tokens(&session, request);
         assert!(!done, "cancellation must not be reported as completion");
         assert!(resets.load(Ordering::Relaxed) >= 1);
