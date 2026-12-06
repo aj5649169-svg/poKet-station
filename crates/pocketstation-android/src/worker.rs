@@ -81,10 +81,7 @@ pub fn start(
 pub fn endpoint() -> String {
     let mut buffer = vec![0u8; 128];
     let length = unsafe {
-        crate::ffi::ps_worker_endpoint(
-            buffer.as_mut_ptr() as *mut std::ffi::c_char,
-            buffer.len(),
-        )
+        crate::ffi::ps_worker_endpoint(buffer.as_mut_ptr() as *mut std::ffi::c_char, buffer.len())
     };
     if length == 0 || length > buffer.len() {
         return String::new();
@@ -144,7 +141,9 @@ pub fn cache_prune(root: &str, max_bytes: u64) -> Result<String, String> {
     let cleanup = cache::prune_cache(Path::new(root), max_bytes).map_err(|e| e.to_string())?;
     Ok(format!(
         "removed_files={};removed_bytes={};remaining_files={};remaining_bytes={}",
-        cleanup.removed_files, cleanup.removed_bytes, cleanup.remaining_files,
+        cleanup.removed_files,
+        cleanup.removed_bytes,
+        cleanup.remaining_files,
         cleanup.remaining_bytes,
     ))
 }
@@ -154,7 +153,9 @@ pub fn cache_clear(root: &str) -> Result<String, String> {
     let cleanup = cache::clear_cache(Path::new(root)).map_err(|e| e.to_string())?;
     Ok(format!(
         "removed_files={};removed_bytes={};remaining_files={};remaining_bytes={}",
-        cleanup.removed_files, cleanup.removed_bytes, cleanup.remaining_files,
+        cleanup.removed_files,
+        cleanup.removed_bytes,
+        cleanup.remaining_files,
         cleanup.remaining_bytes,
     ))
 }
@@ -189,7 +190,10 @@ mod tests {
         assert!(stats.contains("files=1"), "{stats}");
         let pruned = cache_prune(root.to_str().unwrap(), 1024).expect("prune");
         assert!(pruned.contains("removed_files=1"), "{pruned}");
-        assert!(rpc.join("notes.txt").exists(), "unrecognized files are kept");
+        assert!(
+            rpc.join("notes.txt").exists(),
+            "unrecognized files are kept"
+        );
         let cleared = cache_clear(root.to_str().unwrap()).expect("clear");
         assert!(cleared.contains("removed_files=0"), "{cleared}");
         let _ = std::fs::remove_dir_all(&root);

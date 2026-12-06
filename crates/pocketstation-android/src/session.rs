@@ -378,10 +378,10 @@ impl Session {
             return;
         }
         self.inner.control.mark_closed();
-        self.inner
-            .control
-            .cancel_target
-            .store(self.inner.active_request.load(Ordering::Acquire), Ordering::Release);
+        self.inner.control.cancel_target.store(
+            self.inner.active_request.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         if let Some(sender) = lock(&self.inner.commands).clone() {
             let _ = sender.send(Command::Close);
         }
@@ -716,7 +716,10 @@ mod tests {
         let mut finished = false;
         while Instant::now() < deadline {
             match session.poll(Duration::from_millis(500)) {
-                Poll::Event(Event::Token { request_id, text: bytes }) => {
+                Poll::Event(Event::Token {
+                    request_id,
+                    text: bytes,
+                }) => {
                     assert_eq!(request_id, request);
                     text.push(String::from_utf8(bytes).unwrap());
                 }
@@ -833,7 +836,10 @@ mod tests {
         }
         assert_eq!(session.state(), STATE_FAILED);
         assert_eq!(session.failure().as_deref(), Some("model is unreadable"));
-        assert!(matches!(session.generate(b"x", 1), Err(SessionError::Closed)));
+        assert!(matches!(
+            session.generate(b"x", 1),
+            Err(SessionError::Closed)
+        ));
     }
 
     #[test]
@@ -880,7 +886,10 @@ mod tests {
         assert!(handle.join().expect("poller"));
         assert_eq!(session.state(), STATE_CLOSED);
         assert!(matches!(session.poll(Duration::ZERO), Poll::Closed));
-        assert!(matches!(session.generate(b"x", 1), Err(SessionError::Closed)));
+        assert!(matches!(
+            session.generate(b"x", 1),
+            Err(SessionError::Closed)
+        ));
     }
 
     #[test]
