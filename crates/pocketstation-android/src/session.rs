@@ -307,11 +307,10 @@ impl Session {
         if self.inner.control.closed() {
             return Err(SessionError::Closed);
         }
-        let state = self.inner.state();
-        if state != STATE_READY {
-            return Err(SessionError::NotReady(state));
-        }
         let id = self.inner.next_request.fetch_add(1, Ordering::Relaxed);
+        // Claim the single in-flight slot before looking at the state: while a
+        // generation is running the caller must see Busy, not a state race
+        // between GENERATING and a still-visible READY.
         if self
             .inner
             .active_request
@@ -319,6 +318,11 @@ impl Session {
             .is_err()
         {
             return Err(SessionError::Busy);
+        }
+        let state = self.inner.state();
+        if state != STATE_READY {
+            self.inner.active_request.store(0, Ordering::Release);
+            return Err(SessionError::NotReady(state));
         }
         let sender = lock(&self.inner.commands).clone();
         let Some(sender) = sender else {
