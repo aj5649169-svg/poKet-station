@@ -71,7 +71,10 @@ if(NOT POCKETSTATION_ANDROID_ONLY)
 endif()
 
 # ------------------------------------------------ Android embeddable library
-if(ANDROID)
+# Only the AAR build sets POCKETSTATION_ANDROID_ONLY and links the Rust
+# staticlib. The Termux cross-build also uses the Android toolchain but must
+# keep building the CLI, so it must not require the staticlib.
+if(ANDROID AND POCKETSTATION_ANDROID_ONLY)
     if(NOT DEFINED POCKETSTATION_ANDROID_STATICLIB)
         message(FATAL_ERROR
             "POCKETSTATION_ANDROID_STATICLIB must point at libpocketstation_android.a "
