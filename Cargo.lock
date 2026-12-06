@@ -272,6 +272,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pocketstation-android"
+version = "0.1.0"
+dependencies = [
+ "pocketstation-backend",
+ "pocketstation-core",
+]
+
+[[package]]
 name = "pocketstation-cli"
 version = "0.1.0"
 dependencies = [

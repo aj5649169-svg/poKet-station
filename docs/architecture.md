@@ -229,9 +229,42 @@ worker endpoint is still unauthenticated and the relay does not add encryption.
 Without `--measure-network`, no relay or phase synchronization is used and the
 report records that traffic was not measured.
 
+## Android embeddable SDK (v0.2.0)
+
+The Android library keeps the same planner, engine, evidence and cache code but
+changes the process model. An AAR cannot execute a helper from app-writable
+storage (Android mounts it `noexec` and blocks execution from writable app data),
+so the CLI binaries are not shipped. Instead:
+
+```text
+Kotlin API (org.pocketstation.sdk)
+  └── Rust control plane (crates/pocketstation-android, staticlib)
+        └── C ABI (native/engine_abi.h)
+              ├── native/engine.cpp        model, context, sampler, prefix reuse
+              └── ggml RPC server          in-process, 127.0.0.1 only
+Kotlin secure transport ── authenticated AES-GCM TCP ── peer device
+```
+
+- The controller engine connects to remote workers through a loopback relay
+  (`SecureRelay`) that wraps every byte in the encrypted channel. The engine and
+  llama.cpp only see `127.0.0.1`.
+- A worker runs `ggml_backend_rpc_start_server` in the same process on a
+  loopback endpoint and puts `SecureTransportServer` in front of it.
+- The upstream RPC server has no shutdown entry point. The listener is therefore
+  process-scoped; `startWorker` reuses it and `stopWorker` only closes the
+  secure listener and discovery advertisement.
+- One native session per process: the Rust registry rejects a second
+  `session_create`, because log capture and the in-process worker are
+  process-global and a second resident model would double the memory budget.
+- Session lifecycle, event framing, cancellation (request ids) and argument
+  validation stay in Rust. JNI only converts strings, arrays and return codes.
+- Model loading uses `llama_model_load_from_file` on a path or
+  `/proc/self/fd/<fd>`; SAF URIs and shared descriptors are never copied.
+
 ## Backend boundary
 
-The stable boundary for a future app integration is the process adapter:
+The stable boundary for an app integration is the process adapter and, for
+Android, the C ABI:
 
 ```text
 InferenceRequest { model, prompt, ctx, max_tokens, threads, endpoints,
@@ -240,14 +273,17 @@ ExecutorOutput   { stdout bytes, stderr, metrics, devices, evidence, duration }
 ```
 
 The CLI, planner and evidence validation do not depend on llama.cpp headers.
-A future native library or C ABI would need explicit ownership, buffer length,
-lifetime, callback, thread-safety and error contracts. That FFI is intentionally
-not implemented in v0.1.0.
+The v0.2.0 Android SDK adds the explicit C ABI (`native/engine_abi.h`): caller-
+owned buffers, no C++ types or exceptions across the boundary, a documented
+single-thread rule with an external cancel callback, and negative error codes
+with sanitized text. The CLI still uses the in-process C++ engine directly.
 
-## Unsupported in v0.1.0
+## Unsupported in v0.1.0/v0.2.0
 
-- Encryption, authentication or peer authorization on the RPC data plane.
-- Automatic discovery, NAT traversal, public endpoints or port forwarding.
+- Authentication or encryption on the raw RPC data plane itself. The Android SDK
+  wraps it in an authenticated encrypted transport; the CLI does not.
+- Automatic discovery in the CLI (the Android SDK provides NSD discovery with a
+  manual address fallback), NAT traversal, public endpoints or port forwarding.
 - Direct worker-to-worker pipelining.
 - Fault tolerance, request replay or layer migration.
 - GPU/Vulkan offload, heterogeneous performance scheduling or speculative

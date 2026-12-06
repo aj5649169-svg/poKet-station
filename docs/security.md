@@ -291,6 +291,46 @@ its stdin. The protocol is a local framing boundary, not a security control:
   unencrypted channel described above; resident mode does not change its trust
   model.
 
+## Android SDK transport and pairing
+
+The Android library never exposes the raw RPC protocol. `ps_worker_start` in
+`native/engine_abi.cpp` rejects any endpoint whose host is not literally
+`127.0.0.1`; the only LAN-facing listener is the Kotlin secure transport.
+
+Pairing and channel controls:
+
+- Ephemeral ECDH P-256 on both sides; the transcript is SHA-256 of the exact
+  client and server hello bytes. No long-term identity key is used.
+- Interactive pairing derives a six-digit SAS from
+  HMAC-SHA256(shared, "PS1 sas" || transcript). The controller and worker show
+  the same value and each requires a local confirmation. The worker accepts
+  pairing only inside an explicit window (15 s..10 min), and rejects the mode
+  entirely otherwise.
+- The PSK is HKDF-SHA256(shared, transcript, "PS1 pairing psk v1") and is stored
+  wrapped by an AES-256-GCM key in the Android Keystore. If the Keystore entry
+  is lost, the stored pairing is discarded and the user pairs again.
+- Connection authentication is HMAC-SHA256(PSK, "PS1 client auth" || transcript)
+  followed by the complementary server MAC. A wrong PSK, an unknown device or a
+  modified transcript is rejected before any data frame is accepted.
+- Session keys are HKDF-SHA256(shared, transcript, "PS1 session v1", 64), split
+  per direction. Frames are AES-256-GCM with a 12-byte nonce built from the
+  direction byte and a 64-bit counter, and the ciphertext length as AAD. A
+  replayed, reordered, truncated or modified frame fails authentication and
+  closes the channel.
+- Eight failed authentication attempts in a minute stop new connections for the
+  rest of the window. Pairing has a single pending slot; a second request is
+  rejected.
+- Prompts, completions, PSKs and Keystore material never enter diagnostics,
+  notifications or logcat. Error strings are truncated to 300 characters.
+
+Residual risks: discovery advertises the device name, a random device id and the
+transport port in cleartext on the LAN; an active attacker can block or spoof
+service records (the manual address path and the SAS confirmation are the
+recovery). A compromised app process can read the unwrapped PSK, because the
+Keystore protects data at rest, not a running process. Android 15's six-hour
+`dataSync` foreground-service limit can stop a long worker; the app must surface
+that instead of claiming uninterrupted service.
+
 ## Remote probe and cache ownership
 
 - `pocketstation remote` refuses to probe unless SSH verified a caller-supplied

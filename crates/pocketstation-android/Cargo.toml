@@ -1,0 +1,17 @@
+[package]
+name = "pocketstation-android"
+description = "Embeddable Android control plane and C/JNI bridge for Pocket Station"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "pocketstation_android"
+# staticlib is linked into libpocketstation_android.so by native/CMakeLists.txt;
+# rlib keeps the crate unit-testable on the host without a native toolchain.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+pocketstation-core = { path = "../pocketstation-core" }
+pocketstation-backend = { path = "../pocketstation-backend" }

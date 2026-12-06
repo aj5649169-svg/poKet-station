@@ -1,10 +1,13 @@
 # Implementation ledger
 
-Last updated: 2026-12-05. This file is the persistent checkpoint.
+Last updated: 2026-12-06. This file is the persistent checkpoint.
 
 ## Current checkpoint
 
-- Branch: `feat/v0.1.0-distributed-core`
+- Branch: `feat/android-sdk-v0.2.0` (Android integration SDK, base
+  `feat/v0.1.0-distributed-core` at `08a0d78`). Code and audit are complete;
+  CI is delegated to GitHub Actions and is recorded below once green.
+- Prior branch: `feat/v0.1.0-distributed-core`
 - Base: `b75129abc8dca97999e39469257dbf752256e330` (remote `main`, initial commit)
 - Phase I green commit: `7a89ae20fad5df823be8c8511dce1651d6faa57b`
 - Phase I CI: run
@@ -69,6 +72,12 @@ Last updated: 2026-12-05. This file is the persistent checkpoint.
 | P2 Termux/device runtime | NOT RUN | No phone; no runtime claim |
 | P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
+| P5 Android SDK source + security/lifecycle audit | SOURCE COMPLETE | AAR module, JNI bridge, Rust control plane, encrypted transport, pairing, discovery, foreground service and docs; findings fixed below |
+| P5 Android AAR build + Kotlin JVM tests | CI-DELEGATED (PENDING) | `android-sdk` job runs `scripts/build-android-sdk.sh`; no local JDK/Gradle/NDK by instruction |
+| P5 host engine C ABI regression | CI-DELEGATED (PENDING) | `scripts/test-engine-abi.sh` in the `backend` job |
+| P5 emulator instrumentation | NOT RUN | arm64-v8a-only library; no arm64 emulator available |
+| P5 physical-device SDK run | NOT RUN | No phones; no runtime claim |
+| P5 LittleBit Chat integration | NOT RUN | Explicitly deferred to a later task |
 | Phase III-A network observability | CI-VERIFIED | 2/3/4 workers F16/F32, exact per-worker tx/rx and phase deltas; direct/instrumented overhead measured; run #9 green |
 | Phase III-A cache correction | HOST-VERIFIED, CI-VERIFIED | `-c` Boolean + `LLAMA_CACHE`; private `0700` root; cold/warm 36,864,000-byte hit avoided 36.9 MB; bounded inspector/pruner; 60 tests and full integration pass; run #14 green |
 | Phase III-B tensor-aware planning | HOST-VERIFIED, CI-VERIFIED | Exact block/input/output accounting and controller-input rejection; 51 unit tests; run #9 green |
@@ -371,6 +380,67 @@ Exact revisions and license findings are in `docs/research.md`:
 - Cakess `qheisenberg4/cakess` is a stale fork of `evilsocket/cake` with
   `NOASSERTION` license, not independent research code and not reused.
 
+## Phase IV: Android integration SDK (2026-12-06)
+
+Goal: an embeddable AAR with a documented Kotlin API and a narrow native bridge
+that reuses the existing planner, RPC, resident session, prefix reuse, admission
+and cache logic. No Termux package change, no standalone app and no LittleBit
+Chat edit.
+
+Executed design:
+
+- `native/engine.{h,cpp}` extracted from the CLI executor so the CLI and the
+  Android `.so` share one model/context/sampler implementation. Token pieces
+  are delivered through a sink, cancellation uses an atomic flag plus an
+  external callback, and model load observes the progress callback.
+- `native/engine_abi.{h,cpp}` is the C ABI: caller-owned buffers, no C++ types
+  across the boundary, strict argument validation, `stat()`-based worker cache
+  validation, and an in-process `ggml_backend_rpc_start_server` restricted to
+  `127.0.0.1` by `parse_loopback_endpoint`.
+- `native/jni_bridge.cpp` converts UTF-8/UTF-16 explicitly, validates malformed
+  sequences and unpaired surrogates, and maps native failures to
+  `IllegalStateException` only when a handle or request id is invalid.
+- `crates/pocketstation-android` owns lifecycle, request-id cancellation,
+  bounded event queuing, GGUF inspection, admission planning and cache
+  maintenance. Session tests use a fake engine; the FFI engine is Android-only.
+- Kotlin owns Android lifecycle, NSD discovery, pairing UI handshake, the
+  authenticated encrypted transport, Keystore-wrapped PSKs and the dataSync
+  foreground service.
+
+Audit findings fixed during this phase:
+
+- A single `@Synchronized` session lock would have deadlocked the relay (the
+  reader holds the monitor while blocked in `read`, the writer could never send
+  the frame the peer waits for). Replaced with one lock per direction.
+- `ps_worker_start` validated the cache root with `fopen`, which can succeed on
+  a directory. Replaced with `stat()` + `S_ISDIR`.
+- A 256-byte stack buffer silently failed generation for a GGUF token longer
+  than 256 bytes. Replaced with the upstream two-phase `llama_token_to_piece`
+  length query.
+- The JNI UTF-8 decoder accepted malformed continuation bytes and decoded them
+  as different code points, and a 4-byte sequence above U+10FFFF produced a
+  truncated code unit. It now replaces every invalid sequence with U+FFFD.
+  UTF-16-to-UTF-8 also replaces unpaired surrogates instead of emitting invalid
+  bytes.
+- ``session_generate`` could succeed twice before the state flip and the C ABI
+  allowed two resident sessions, which would interleave the process-global log
+  capture. The session CAS and the C ABI now enforce one active request and one
+  resident session.
+- A token piece larger than the JNI output buffer was dropped silently. The Rust
+  event sink now splits at 16 KiB.
+- After a DONE event the session briefly still reported GENERATING, so a caller
+  that immediately submitted the next request could observe a stale state. The
+  session now returns to READY before the terminal event is queued.
+- Unloading the model during a stream left the collecting coroutine polling a
+  destroyed handle forever. The flow now emits `Failed(-1, ...)` and stops.
+- The foreground wake lock used a single one-hour timeout that expired silently;
+  it is now renewed in 30-minute slices while the service is alive.
+
+Verification state: source-level audit only in this workspace. Rust, Kotlin,
+Gradle, JDK, CMake and the NDK are intentionally absent, so compilation and the
+JVM/host tests are delegated to CI (see the gate table). Emulator and physical
+device runtime are NOT RUN.
+
 ## Known limitations
 
 - No physical Android/Termux run; no multi-phone capacity or performance data.
@@ -410,6 +480,17 @@ unauthenticated and does not make the data plane safe.
 - The synthetic fixtures are not language models; their output is arbitrary bytes.
 - The Android package was rebuilt locally and ELF-inspected; it has not been
   run on a phone.
+- The Android SDK AAR is arm64-v8a only and has no emulator or device runtime
+  evidence. Its JNI library embeds llama.cpp, so the AAR is large and the first
+  model load still dominates startup.
+- The in-process RPC server has no upstream shutdown call. Its loopback listener
+  lives until the process exits and is reused by later `startWorker` calls.
+- The SDK serialises one resident session per process, because log capture and
+  the RPC worker are process-global. Concurrent model loads are rejected.
+- Android 15 limits `dataSync` foreground services to six hours per day; the SDK
+  does not attempt to bypass that platform limit.
+- Discovery is LAN-only NSD plus manual addresses; there is no NAT traversal or
+  cross-subnet discovery.
 
 ## Next commands
 
@@ -427,6 +508,8 @@ cargo build --release --locked --workspace
   --model fixtures/generated/tiny-pocket-f16.gguf --prompt hello \
   --ctx 64 --max-tokens 8 --json
 ANDROID_NDK=/path/to/ndk ./scripts/build-android.sh
+./scripts/test-engine-abi.sh
+ANDROID_NDK=/path/to/ndk ./scripts/build-android-sdk.sh
 ```
 
 After pushing, check the `ci` workflow on the Phase II commit and record the run

@@ -12,6 +12,7 @@ permissions:
 env:
   RUST_TOOLCHAIN: "1.90.0"
   LLAMA_PIN: "03813c56e47f6cd7a9b9bc2ad8edcebed88ce342"
+  NDK_VERSION: "28.2.13676358"
 
 jobs:
   rust:
@@ -101,6 +102,11 @@ jobs:
           ./scripts/gen-fixture.sh --precision f16
           ./scripts/gen-fixture.sh --precision f32
 
+      - name: Engine C ABI regression (host)
+        # The JNI bridge calls this exact ABI. It is host coverage for load,
+        # streaming, cancellation, reset and the loopback worker rules.
+        run: ./scripts/test-engine-abi.sh
+
       - name: Run real F16/F32 two/three-worker and repeated-run tests
         run: ./scripts/test-distributed.sh
 
@@ -129,6 +135,71 @@ jobs:
             target/evidence/**/*.json
             target/evidence/unreachable-worker.log
             native/build/backend-manifest.json
+
+  android-sdk:
+    name: Android SDK AAR and JVM tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Gradle 8.11.1
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" \
+            https://services.gradle.org/distributions/gradle-8.11.1-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP/gradle"
+          echo "$RUNNER_TEMP/gradle/gradle-8.11.1/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Rust toolchain and Android target
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
+            --component rustfmt,clippy
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-linux-android
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-sdk-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-sdk-cargo-${{ env.RUST_TOOLCHAIN }}-
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android platform 35 and NDK r28.2
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" \
+            "cmake;3.22.1" "ndk;${NDK_VERSION}"
+          test -f "${ANDROID_HOME}/ndk/${NDK_VERSION}/source.properties"
+
+      - uses: actions/cache@v4
+        with:
+          path: vendor/llama.cpp
+          key: llama-${{ env.LLAMA_PIN }}
+
+      - name: Build AAR, run JVM tests and verify packaging
+        run: |
+          export ANDROID_NDK="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          ./scripts/build-android-sdk.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pocketstation-android-sdk
+          if-no-files-found: warn
+          path: |
+            dist/android-sdk/*.aar
+            dist/android-sdk/*.sha256
 
   android:
     name: Android ARM64 cross-build and ELF inspection

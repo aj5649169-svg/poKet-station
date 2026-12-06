@@ -16,9 +16,14 @@ and this file before editing. Task-specific user instructions take precedence.
 crates/pocketstation-core/     GGUF parser, endpoint rules, planner, evidence
 crates/pocketstation-backend/  backend discovery/manifest, workers, executor
 crates/pocketstation-cli/      worker/status/plan/baseline/run/benchmark
+crates/pocketstation-android/  Android SDK control plane and C ABI (v0.2.0)
 native/pocketstation-exec.cpp  narrow llama.cpp RPC executor
-native/CMakeLists.txt          builds only llama + ggml-rpc + RPC server
-scripts/                       fetch, build, fixture, integration, Android
+native/engine.{h,cpp}          shared model/context/sampler engine (CLI + SDK)
+native/engine_abi.{h,cpp}      C ABI for the Rust control plane
+native/jni_bridge.cpp          JNI bridge to the Rust C ABI
+native/CMakeLists.txt          llama + ggml-rpc + RPC server + Android .so
+android/pocketstation-sdk/     embeddable AAR (Kotlin + JNI)
+scripts/                       fetch, build, fixture, integration, Android SDK
 fixtures/                      deterministic synthetic GGUF generator
 ```
 
@@ -66,6 +71,8 @@ python3 -m pip install --target .tools/pylibs numpy pyyaml   # fixture only
 ./scripts/gen-fixture.sh
 ./scripts/test-distributed.sh
 ANDROID_NDK=/path/to/ndk ./scripts/build-android.sh
+# Android SDK AAR (JDK 17, Gradle 8.11, NDK r28.2, Rust android target):
+ANDROID_NDK=/path/to/ndk ./scripts/build-android-sdk.sh
 ```
 
 Host integration shares physical RAM and must be labelled `multiprocess_host`.
@@ -89,4 +96,7 @@ P0/P1 are verified on a Linux host for F16 and F32. P2 is verified as a
 cross-build and ELF inspection only; Termux/phone runtime is NOT RUN. P3 was
 verified by CI run 46939388063 on implementation commit 0b36e25; each new commit
 needs its own green run. P4 physical multi-phone and F16 capacity are NOT RUN.
-Do not upgrade those gates without new evidence.
+The v0.2.0 Android SDK (`android/`) is source-complete and audited, but its AAR
+build, JVM tests and host C ABI test are CI-delegated; emulator and
+physical-device runtime are NOT RUN. Do not upgrade those gates without new
+evidence.

@@ -3,6 +3,7 @@ members = [
     "crates/pocketstation-core",
     "crates/pocketstation-backend",
     "crates/pocketstation-cli",
+    "crates/pocketstation-android",
 ]
 resolver = "2"
 
