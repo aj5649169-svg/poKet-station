@@ -333,6 +333,7 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
                       int & exit_code) {
     cancel_requested_.store(false, std::memory_order_relaxed);
     result = GenResult{};
+    load_error_.clear();
 
     const bool reuse = reuse_active_;
     if (reuse) {
@@ -343,21 +344,23 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
 
     const int n_prompt = -llama_tokenize(vocab_, prompt_data, prompt_len, nullptr, 0, true, true);
     if (n_prompt <= 0) {
-        std::fprintf(stderr, "pocketstation: failed to tokenize prompt\n");
+        load_error_ = "failed to tokenize prompt";
+        std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
         exit_code = EXIT_CONTEXT;
         return false;
     }
     if (n_prompt >= ctx_size) {
-        std::fprintf(stderr,
-            "pocketstation: prompt has %d tokens but context is %d; increase --ctx\n",
-            n_prompt, ctx_size);
+        load_error_ = "prompt has " + std::to_string(n_prompt) + " tokens but context is " +
+            std::to_string(ctx_size);
+        std::fprintf(stderr, "pocketstation: %s; increase --ctx\n", load_error_.c_str());
         exit_code = EXIT_CONTEXT;
         return false;
     }
     std::vector<llama_token> prompt_tokens(static_cast<std::size_t>(n_prompt));
     if (llama_tokenize(vocab_, prompt_data, prompt_len, prompt_tokens.data(),
                        prompt_tokens.size(), true, true) < 0) {
-        std::fprintf(stderr, "pocketstation: failed to tokenize prompt\n");
+        load_error_ = "failed to tokenize prompt";
+        std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
         exit_code = EXIT_CONTEXT;
         return false;
     }
@@ -375,10 +378,11 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
         // positions, so this bound keeps every write inside the effective
         // context. The independent path keeps its historical check above.
         if (static_cast<int64_t>(n_prompt) + max_tokens > static_cast<int64_t>(n_ctx_)) {
-            std::fprintf(stderr,
-                "pocketstation: prompt has %d tokens and the generation budget is %d, "
-                "which exceeds the %u-token context; increase --ctx\n",
-                n_prompt, max_tokens, n_ctx_);
+            load_error_ = "prompt has " + std::to_string(n_prompt) +
+                " tokens and the generation budget is " + std::to_string(max_tokens) +
+                ", which exceeds the " + std::to_string(n_ctx_) +
+                "-token context; increase --ctx";
+            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
             exit_code = EXIT_CONTEXT;
             return false;
         }
@@ -422,7 +426,8 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
 
     if (!batch_set_tokens(batch_, prompt_tokens.data() + evaluate_from,
                           n_prompt - evaluate_from, evaluate_from)) {
-        std::fprintf(stderr, "pocketstation: failed to build the prompt batch\n");
+        load_error_ = "failed to build the prompt batch";
+        std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
         exit_code = EXIT_EVAL;
         return false;
     }
@@ -438,7 +443,8 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
                 reset_context();
                 return true;
             }
-            std::fprintf(stderr, "pocketstation: encoder evaluation failed\n");
+            load_error_ = "encoder evaluation failed";
+            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
             exit_code = EXIT_EVAL;
             return false;
         }
@@ -448,7 +454,8 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
             decoder_start = llama_vocab_bos(vocab_);
         }
         if (!batch_set_tokens(batch_, &decoder_start, 1, 0)) {
-            std::fprintf(stderr, "pocketstation: failed to build the decoder batch\n");
+            load_error_ = "failed to build the decoder batch";
+            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
             exit_code = EXIT_EVAL;
             return false;
         }
@@ -484,7 +491,8 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
                 reset_context();
                 return true;
             }
-            std::fprintf(stderr, "pocketstation: decode failed\n");
+            load_error_ = "decode failed";
+            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
             exit_code = EXIT_EVAL;
             return false;
         }
@@ -520,7 +528,8 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
         // failing at 256 bytes.
         const int required = llama_token_to_piece(vocab_, token, nullptr, 0, 0, true);
         if (required < 0) {
-            std::fprintf(stderr, "pocketstation: failed to convert token\n");
+            load_error_ = "failed to convert token";
+            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
             exit_code = EXIT_EVAL;
             return false;
         }
@@ -530,7 +539,8 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
                                : llama_token_to_piece(vocab_, token, piece.data(), required, 0,
                                                       true);
         if (length < 0) {
-            std::fprintf(stderr, "pocketstation: failed to convert token\n");
+            load_error_ = "failed to convert token";
+            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
             exit_code = EXIT_EVAL;
             return false;
         }
@@ -545,7 +555,8 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
             }
         } else if (text == nullptr &&
                    std::fwrite(piece.data(), 1, piece.size(), stdout) != piece.size()) {
-            std::fprintf(stderr, "pocketstation: failed to write output token\n");
+            load_error_ = "failed to write output token";
+            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
             exit_code = EXIT_EVAL;
             return false;
         }
@@ -557,7 +568,8 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
             break;
         }
         if (!batch_set_tokens(batch_, &token, 1, n_pos)) {
-            std::fprintf(stderr, "pocketstation: failed to build the decode batch\n");
+            load_error_ = "failed to build the decode batch";
+            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
             exit_code = EXIT_EVAL;
             return false;
         }

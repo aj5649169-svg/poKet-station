@@ -87,6 +87,23 @@ ps_engine * load(const std::string & model, int32_t ctx, bool reuse, int32_t * e
     return engine;
 }
 
+// On failure the ABI reports the engine's message; the backend's own log is
+// captured in-process, so print it line by line to make the reason visible.
+void dump_backend_log(ps_engine * engine) {
+    std::vector<char> log(256 * 1024, 0);
+    const std::size_t bytes = ps_engine_take_log(engine, log.data(), log.size());
+    std::size_t start = 0;
+    while (start < bytes) {
+        std::size_t end = start;
+        while (end < bytes && log[end] != '\n') {
+            ++end;
+        }
+        std::fprintf(stderr, "backend: %.*s\n", static_cast<int>(end - start),
+                     log.data() + start);
+        start = end + 1;
+    }
+}
+
 bool port_free(int port) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -173,6 +190,9 @@ int main(int argc, char ** argv) {
                                                 capture_sink, &capture, &result, &exit_class,
                                                 buffer, sizeof(buffer));
         CHECK(code == 0, buffer);
+        if (code != 0) {
+            dump_backend_log(engine);
+        }
         CHECK(result.prompt_tokens > 0, "prompt tokens must be counted");
         CHECK(result.output_tokens >= 0, "output tokens must be counted");
         CHECK(static_cast<int32_t>(capture.tokens.size()) == result.output_tokens,

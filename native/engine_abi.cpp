@@ -239,9 +239,7 @@ int32_t ps_engine_generate(ps_engine * handle, const char * prompt, std::size_t 
     }
     if (!ok) {
         set_error(error, error_len,
-                  exit_code == pocketstation::EXIT_CONTEXT
-                      ? "prompt or generation budget exceeds the context"
-                      : "generation failed");
+                  engine->load_error().empty() ? "generation failed" : engine->load_error());
         return -1;
     }
     return 0;

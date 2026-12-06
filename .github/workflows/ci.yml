@@ -145,7 +145,7 @@ jobs:
           ./scripts/test-engine-abi.sh > /tmp/engine-abi.log 2>&1
           status=$?
           if [ "$status" -ne 0 ]; then
-            grep -E "^FAIL |^usage:|failure\\(s\\)" /tmp/engine-abi.log | head -10 |
+            grep -E "^FAIL |^usage:|failure\\(s\\)|^backend: " /tmp/engine-abi.log | head -20 |
               while IFS= read -r line; do echo "::error title=engine-abi::${line}"; done
             tail -n 20 /tmp/engine-abi.log
           fi
