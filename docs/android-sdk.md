@@ -61,7 +61,8 @@ The script fetches the pinned llama.cpp source, builds
 `:assembleRelease`, then verifies the AAR before writing it to
 `dist/android-sdk/`:
 
-- `jni/arm64-v8a/libpocketstation_android.so` and `libc++_shared.so` exist;
+- `jni/arm64-v8a/libpocketstation_android.so` exists, and
+  `libc++_shared.so` is packaged whenever the library depends on it;
 - every `PT_LOAD` segment has `p2align = 0x4000` (16 KiB);
 - no `DT_NEEDED` entry references `libllama`/`libggml` or an absolute path;
 - the JNI symbol `Java_org_pocketstation_sdk_NativeBridge_nativeSessionCreate`

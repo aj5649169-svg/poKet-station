@@ -58,9 +58,8 @@ unzip -q "${AAR}" -d "${WORK}"
 
 JNI_DIR="${WORK}/jni/arm64-v8a"
 [[ -d "${JNI_DIR}" ]] || fail "AAR has no jni/arm64-v8a directory"
-for library in libpocketstation_android.so libc++_shared.so; do
-    [[ -f "${JNI_DIR}/${library}" ]] || fail "AAR is missing ${library}"
-done
+[[ -f "${JNI_DIR}/libpocketstation_android.so" ]] ||
+    fail "AAR is missing libpocketstation_android.so"
 [[ -f "${WORK}/classes.jar" ]] || fail "AAR is missing classes.jar"
 
 for library in "${JNI_DIR}"/*.so; do
@@ -87,6 +86,13 @@ for library in "${JNI_DIR}"/*.so; do
     echo "${name} LOAD alignment: 16 KiB"
     readelf -dW "${library}" | sed -n 's/.*NEEDED.*\[\(.*\)\]/  needs \1/p'
 done
+
+# The NDK may link the C++ runtime statically or share it. If any packaged
+# library was linked against the shared runtime, the AAR must carry it too.
+if readelf -dW "${JNI_DIR}"/*.so | grep -q "NEEDED.*libc++_shared.so"; then
+    [[ -f "${JNI_DIR}/libc++_shared.so" ]] ||
+        fail "the JNI library links libc++_shared.so but the AAR does not package it"
+fi
 
 # The JNI symbols must exist in the packaged library; a silent rename breaks
 # every call at runtime while still producing a valid AAR.
