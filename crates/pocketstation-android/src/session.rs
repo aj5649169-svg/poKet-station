@@ -235,6 +235,20 @@ impl Inner {
     fn record_failure(&self, message: String) {
         *lock(&self.failure) = Some(message);
     }
+
+    /// Publish a load failure and close the session in one step. The failure
+    /// event, the `FAILED` state and the closed flag must become visible
+    /// together: a caller that observes `LOAD_FAILED` and immediately submits a
+    /// request must see `Closed`, never `NotReady`.
+    fn fail_load(&self, message: String) {
+        self.record_failure(message.clone());
+        self.set_state(STATE_FAILED);
+        let mut queue = lock(&self.queue);
+        queue.events.push_back(Event::LoadFailed { message });
+        queue.closed = true;
+        self.control.mark_closed();
+        self.wake.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -322,6 +336,11 @@ impl Session {
         let state = self.inner.state();
         if state != STATE_READY {
             self.inner.active_request.store(0, Ordering::Release);
+            // A failed load leaves no engine behind, so the session is closed to
+            // new work even before the flags and queue are finalised.
+            if state == STATE_FAILED {
+                return Err(SessionError::Closed);
+            }
             return Err(SessionError::NotReady(state));
         }
         let sender = lock(&self.inner.commands).clone();
@@ -432,14 +451,11 @@ fn run(inner: Arc<Inner>, factory: Box<dyn EngineFactory>, receiver: Receiver<Co
             if inner.control.closed() {
                 return;
             }
-            inner.record_failure(error.message.clone());
-            inner.set_state(STATE_FAILED);
-            inner.push_event(Event::LoadFailed {
-                message: error.message,
-            });
-            // No engine exists, so no further request can be served. The
-            // queued failure event is still delivered before `Closed`.
-            inner.control.mark_closed();
+            // No engine exists, so no further request can be served. Publish
+            // the failure event and the closed state together so a caller that
+            // reads the event cannot race the closure. The queued failure event
+            // is still delivered before `Closed`.
+            inner.fail_load(error.message);
         }
     }
     if inner.state() != STATE_FAILED {
