@@ -81,10 +81,10 @@ impl SessionConfig {
         if self.model.trim().is_empty() {
             return Err("model path is required".to_owned());
         }
-        if self.ctx == 0 || self.ctx > 1_000_000 {
+        if !(1..=1_000_000).contains(&self.ctx) {
             return Err(format!("context {} is outside 1..1000000", self.ctx));
         }
-        if self.threads == 0 || self.threads > 1024 {
+        if !(1..=1024).contains(&self.threads) {
             return Err(format!("threads {} is outside 1..1024", self.threads));
         }
         if self.endpoints.len() > MAX_WORKERS {

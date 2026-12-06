@@ -48,7 +48,32 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          set +e
+          cargo clippy --workspace --all-targets --locked --message-format=json -- -D warnings > /tmp/clippy.json
+          status=$?
+          python3 - <<'PY'
+          import json
+          codes = {}
+          for line in open('/tmp/clippy.json'):
+              try:
+                  message = json.loads(line)
+              except ValueError:
+                  continue
+              if message.get('reason') != 'compiler-message':
+                  continue
+              diagnostic = message['message']
+              if diagnostic.get('level') != 'error':
+                  continue
+              code = (diagnostic.get('code') or {}).get('code', 'error')
+              spans = diagnostic.get('spans') or []
+              where = f"{spans[0]['file_name']}:{spans[0]['line_start']}" if spans else '?'
+              codes.setdefault(code, []).append(where)
+          print(f"clippy diagnostics: {sum(len(v) for v in codes.values())}")
+          for code, places in sorted(codes.items()):
+              print(f"{code}: {len(places)} {places[0]}")
+          PY
+          exit $status
 
       - name: Unit tests
         run: cargo test --workspace --locked

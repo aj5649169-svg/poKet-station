@@ -8,7 +8,7 @@
 //! available.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -95,9 +95,14 @@ pub extern "C" fn ps_android_version() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn ps_android_machine() -> *const c_char {
-    b"arm64-v8a\0".as_ptr() as *const c_char
+    c"arm64-v8a".as_ptr()
 }
 
+/// Inspect a GGUF file and report its metadata.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated string, and `output` must point to
+/// `output_len` writable bytes or be null with `output_len` equal to zero.
 #[no_mangle]
 pub unsafe extern "C" fn ps_android_inspect_model(
     path: *const c_char,
@@ -119,7 +124,14 @@ pub unsafe extern "C" fn ps_android_inspect_model(
     }
 }
 
+/// Plan layer placement from worker capacity.
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated string; `worker_free` and
+/// `worker_caps` must point to `worker_count` readable values (the latter may
+/// be null); `output` must point to `output_len` writable bytes or be null.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)] // The JNI signature is fixed by jni_bridge.cpp.
 pub unsafe extern "C" fn ps_android_plan_model(
     path: *const c_char,
     ctx: i32,
@@ -171,6 +183,11 @@ pub unsafe extern "C" fn ps_android_plan_model(
     }
 }
 
+/// Probe an RPC worker endpoint for capacity.
+///
+/// # Safety
+/// `endpoint` must be a valid NUL-terminated string, and `output` must point
+/// to `output_len` writable bytes or be null with `output_len` equal to zero.
 #[no_mangle]
 pub unsafe extern "C" fn ps_android_probe_worker(
     endpoint: *const c_char,
@@ -204,8 +221,8 @@ pub unsafe extern "C" fn ps_android_probe_worker(
             capabilities.protocol_version,
             capabilities.server_flags,
             capabilities.device_count,
-            first.map(|device| device.free_bytes).unwrap_or(0),
-            first.map(|device| device.total_bytes).unwrap_or(0),
+            first.map_or(0, |device| device.free_bytes),
+            first.map_or(0, |device| device.total_bytes),
             capabilities.probe_ms,
             devices,
         ))
@@ -216,7 +233,15 @@ pub unsafe extern "C" fn ps_android_probe_worker(
     }
 }
 
+/// Create the single resident model session.
+///
+/// # Safety
+/// `model` must be a valid NUL-terminated string; `endpoints` must point to
+/// `endpoint_count` valid string pointers; `split` must point to
+/// `split_count` readable floats; `output` must be writable for `output_len`
+/// bytes or null.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)] // The JNI signature is fixed by jni_bridge.cpp.
 pub unsafe extern "C" fn ps_android_session_create(
     model: *const c_char,
     ctx: i32,
@@ -283,6 +308,11 @@ pub unsafe extern "C" fn ps_android_session_create(
     }
 }
 
+/// Queue one generation request.
+///
+/// # Safety
+/// `prompt` must point to `prompt_len` readable bytes, and `output` must
+/// point to `output_len` writable bytes or be null with `output_len` zero.
 #[no_mangle]
 pub unsafe extern "C" fn ps_android_session_generate(
     handle: u64,
@@ -317,8 +347,13 @@ pub unsafe extern "C" fn ps_android_session_generate(
     }
 }
 
+/// Poll one queued event.
+///
+/// # Safety
+/// `output` must point to `output_len` writable bytes or be null with
+/// `output_len` equal to zero.
 #[no_mangle]
-pub extern "C" fn ps_android_session_poll(
+pub unsafe extern "C" fn ps_android_session_poll(
     handle: u64,
     timeout_ms: i32,
     output: *mut c_char,
@@ -349,8 +384,13 @@ pub extern "C" fn ps_android_session_state(handle: u64) -> i32 {
     }
 }
 
+/// Report session state and loaded-model evidence.
+///
+/// # Safety
+/// `output` must point to `output_len` writable bytes or be null with
+/// `output_len` equal to zero.
 #[no_mangle]
-pub extern "C" fn ps_android_session_info(
+pub unsafe extern "C" fn ps_android_session_info(
     handle: u64,
     output: *mut c_char,
     output_len: usize,
@@ -431,6 +471,12 @@ pub extern "C" fn ps_android_session_destroy(handle: u64) -> i32 {
     }
 }
 
+/// Start the in-process RPC worker.
+///
+/// # Safety
+/// `endpoint` must be a valid NUL-terminated string, `cache_root` may be
+/// null or a valid NUL-terminated string, and `output` must be writable for
+/// `output_len` bytes or null.
 #[no_mangle]
 pub unsafe extern "C" fn ps_android_worker_start(
     endpoint: *const c_char,
@@ -457,8 +503,13 @@ pub unsafe extern "C" fn ps_android_worker_start(
     }
 }
 
+/// Copy the active worker endpoint into `output`.
+///
+/// # Safety
+/// `output` must point to `output_len` writable bytes or be null with
+/// `output_len` equal to zero.
 #[no_mangle]
-pub extern "C" fn ps_android_worker_endpoint(output: *mut c_char, output_len: usize) -> usize {
+pub unsafe extern "C" fn ps_android_worker_endpoint(output: *mut c_char, output_len: usize) -> usize {
     let endpoint = worker::endpoint();
     if write_text(output, output_len, &endpoint) == OK {
         endpoint.len()
@@ -467,6 +518,11 @@ pub extern "C" fn ps_android_worker_endpoint(output: *mut c_char, output_len: us
     }
 }
 
+/// Report cache statistics below `root`.
+///
+/// # Safety
+/// `root` must be a valid NUL-terminated string, and `output` must point to
+/// `output_len` writable bytes or be null with `output_len` equal to zero.
 #[no_mangle]
 pub unsafe extern "C" fn ps_android_cache_stats(
     root: *const c_char,
@@ -483,6 +539,11 @@ pub unsafe extern "C" fn ps_android_cache_stats(
     }
 }
 
+/// Evict cache entries until the budget is met.
+///
+/// # Safety
+/// `root` must be a valid NUL-terminated string, and `output` must point to
+/// `output_len` writable bytes or be null with `output_len` equal to zero.
 #[no_mangle]
 pub unsafe extern "C" fn ps_android_cache_prune(
     root: *const c_char,
@@ -500,6 +561,11 @@ pub unsafe extern "C" fn ps_android_cache_prune(
     }
 }
 
+/// Remove recognized cache entries below `root`.
+///
+/// # Safety
+/// `root` must be a valid NUL-terminated string, and `output` must point to
+/// `output_len` writable bytes or be null with `output_len` equal to zero.
 #[no_mangle]
 pub unsafe extern "C" fn ps_android_cache_clear(
     root: *const c_char,
@@ -610,7 +676,14 @@ mod tests {
         assert_eq!(ps_android_session_reset(999_999), FAILED);
         let mut output = buffer();
         assert_eq!(
-            ps_android_session_poll(999_999, 0, output.as_mut_ptr() as *mut c_char, output.len()),
+            unsafe {
+                ps_android_session_poll(
+                    999_999,
+                    0,
+                    output.as_mut_ptr() as *mut c_char,
+                    output.len(),
+                )
+            },
             FAILED
         );
     }

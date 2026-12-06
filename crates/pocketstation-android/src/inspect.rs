@@ -137,8 +137,7 @@ pub fn plan_workers(
         controller_available
     } else {
         pocketstation_backend::hostinfo::memory_info()
-            .map(|info| info.available_bytes)
-            .unwrap_or(0)
+            .map_or(0, |info| info.available_bytes)
     };
     let nodes: Vec<NodeBudget> = workers
         .iter()

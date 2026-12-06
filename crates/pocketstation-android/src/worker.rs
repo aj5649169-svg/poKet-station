@@ -18,6 +18,7 @@ pub const WORKER_UNAVAILABLE: i32 = -2;
 
 /// Validate the cache root the worker passes to upstream. It must be an
 /// absolute directory the app owns; upstream appends `/rpc` itself.
+#[cfg(any(target_os = "android", test))]
 pub fn validate_cache_root(root: &str) -> Result<(), String> {
     if root.is_empty() {
         return Ok(());
@@ -94,6 +95,7 @@ pub fn endpoint() -> String {
     String::new()
 }
 
+#[cfg(target_os = "android")]
 fn read_error(buffer: &[u8]) -> String {
     let end = buffer
         .iter()
@@ -135,7 +137,7 @@ pub fn cache_stats(root: &str) -> Result<String, String> {
 
 pub fn cache_prune(root: &str, max_bytes: u64) -> Result<String, String> {
     validate_root(root)?;
-    if max_bytes == 0 || max_bytes > 0x1_0000_0000_0000 {
+    if !(1..=0x1_0000_0000_0000).contains(&max_bytes) {
         return Err("cache budget is outside 1 byte..1 TiB".to_owned());
     }
     let cleanup = cache::prune_cache(Path::new(root), max_bytes).map_err(|e| e.to_string())?;
