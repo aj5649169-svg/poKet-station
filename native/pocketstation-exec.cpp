@@ -20,6 +20,7 @@
 // argument parsing plus the line protocol.
 
 #include "engine.h"
+#include "ggml.h"
 
 #include <cctype>
 #include <cerrno>
