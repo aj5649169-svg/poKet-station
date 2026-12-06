@@ -180,7 +180,9 @@ pub fn plan_workers(
                 (
                     format!(
                         "{}:{}..{}",
-                        node.endpoint, node.assigned_layers.start, node.assigned_layers.end_exclusive
+                        node.endpoint,
+                        node.assigned_layers.start,
+                        node.assigned_layers.end_exclusive
                     ),
                     node.total_required_bytes,
                     node.usable_bytes,

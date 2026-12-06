@@ -182,9 +182,11 @@ pub unsafe extern "C" fn ps_android_probe_worker(
         let endpoint_text = unsafe { read_str(endpoint) }?;
         let endpoint = Endpoint::parse(endpoint_text).map_err(|error| error.to_string())?;
         let timeout = timeout_ms.clamp(100, MAX_TIMEOUT_MS);
-        let capabilities =
-            pocketstation_backend::rpc_probe::probe_rpc(&endpoint, Duration::from_millis(timeout as u64))
-                .map_err(|error| error.to_string())?;
+        let capabilities = pocketstation_backend::rpc_probe::probe_rpc(
+            &endpoint,
+            Duration::from_millis(timeout as u64),
+        )
+        .map_err(|error| error.to_string())?;
         let devices = capabilities
             .devices
             .iter()
@@ -608,12 +610,7 @@ mod tests {
         assert_eq!(ps_android_session_reset(999_999), FAILED);
         let mut output = buffer();
         assert_eq!(
-            ps_android_session_poll(
-                999_999,
-                0,
-                output.as_mut_ptr() as *mut c_char,
-                output.len()
-            ),
+            ps_android_session_poll(999_999, 0, output.as_mut_ptr() as *mut c_char, output.len()),
             FAILED
         );
     }
@@ -643,12 +640,17 @@ mod tests {
         let pointer = ps_android_version();
         let version = unsafe { CStr::from_ptr(pointer) }.to_str().unwrap();
         assert!(
-            version.starts_with(&format!("pocketstation-android {}", env!("CARGO_PKG_VERSION"))),
+            version.starts_with(&format!(
+                "pocketstation-android {}",
+                env!("CARGO_PKG_VERSION")
+            )),
             "{version}"
         );
         assert_eq!(ps_android_abi_version(), ABI_VERSION);
         assert_eq!(
-            unsafe { CStr::from_ptr(ps_android_machine()) }.to_str().unwrap(),
+            unsafe { CStr::from_ptr(ps_android_machine()) }
+                .to_str()
+                .unwrap(),
             "arm64-v8a"
         );
     }

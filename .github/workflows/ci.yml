@@ -173,10 +173,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-sdk-cargo-${{ env.RUST_TOOLCHAIN }}-
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install Android platform 35 and NDK r28.2
         run: |
+          # Use the runner's preinstalled cmdline-tools (20.0). The
+          # setup-android action fails while accepting licenses on this image.
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager --install "platforms;android-35" "build-tools;35.0.0" \
             "cmake;3.22.1" "ndk;${NDK_VERSION}"

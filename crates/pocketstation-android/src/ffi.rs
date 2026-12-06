@@ -253,7 +253,8 @@ impl EngineFactory for FfiEngineFactory {
                     .map_err(|_| EngineError::new("worker endpoint contains a NUL byte"))
             })
             .collect::<Result<_, _>>()?;
-        let endpoint_ptrs: Vec<*const c_char> = endpoints.iter().map(|value| value.as_ptr()).collect();
+        let endpoint_ptrs: Vec<*const c_char> =
+            endpoints.iter().map(|value| value.as_ptr()).collect();
 
         let cancel_user = Arc::into_raw(control) as *mut c_void;
         let engine_config = PsEngineConfig {

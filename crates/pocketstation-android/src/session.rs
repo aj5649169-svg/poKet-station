@@ -129,7 +129,9 @@ impl std::fmt::Display for SessionError {
             }
             SessionError::Closed => write!(formatter, "session is closed"),
             SessionError::InvalidArgument(message) => write!(formatter, "{message}"),
-            SessionError::Spawn(message) => write!(formatter, "cannot start the engine thread: {message}"),
+            SessionError::Spawn(message) => {
+                write!(formatter, "cannot start the engine thread: {message}")
+            }
         }
     }
 }

@@ -74,17 +74,11 @@ pub fn encode(event: &Event) -> String {
         Event::Done {
             request_id,
             metrics,
-        } => format!(
-            "{KIND_DONE}|{request_id}|{}",
-            encode_metrics(metrics)
-        ),
+        } => format!("{KIND_DONE}|{request_id}|{}", encode_metrics(metrics)),
         Event::Cancelled {
             request_id,
             metrics,
-        } => format!(
-            "{KIND_CANCELLED}|{request_id}|{}",
-            encode_metrics(metrics)
-        ),
+        } => format!("{KIND_CANCELLED}|{request_id}|{}", encode_metrics(metrics)),
         Event::Error {
             request_id,
             code,
@@ -163,10 +157,7 @@ mod tests {
         let fields: Vec<&str> = encoded.split('|').collect();
         assert_eq!(fields[0], KIND_TOKEN);
         assert_eq!(fields[1], "7");
-        assert_eq!(
-            base64::decode(fields[2]).unwrap(),
-            b"a|b\n\0".to_vec()
-        );
+        assert_eq!(base64::decode(fields[2]).unwrap(), b"a|b\n\0".to_vec());
     }
 
     #[test]
@@ -185,10 +176,7 @@ mod tests {
                 reuse_reason: "partial_hit".to_owned(),
             },
         };
-        assert_eq!(
-            encode(&event),
-            "DONE|3|11|4|100|900|50|8|8|3|partial_hit"
-        );
+        assert_eq!(encode(&event), "DONE|3|11|4|100|900|50|8|8|3|partial_hit");
     }
 
     #[test]

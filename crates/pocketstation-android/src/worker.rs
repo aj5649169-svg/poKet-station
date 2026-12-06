@@ -37,7 +37,12 @@ pub fn validate_cache_root(root: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "android")]
-pub fn start(endpoint: &str, cache_root: &str, threads: u32, timeout_ms: u32) -> Result<i32, String> {
+pub fn start(
+    endpoint: &str,
+    cache_root: &str,
+    threads: u32,
+    timeout_ms: u32,
+) -> Result<i32, String> {
     validate_cache_root(cache_root)?;
     let endpoint_c = std::ffi::CString::new(endpoint)
         .map_err(|_| "worker endpoint contains a NUL byte".to_owned())?;

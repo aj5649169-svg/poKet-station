@@ -24,7 +24,9 @@ pub mod inspect;
 pub mod session;
 pub mod worker;
 
-pub use events::{Event, KIND_CANCELLED, KIND_DONE, KIND_ERROR, KIND_LOAD_FAILED, KIND_READY, KIND_TOKEN};
+pub use events::{
+    Event, KIND_CANCELLED, KIND_DONE, KIND_ERROR, KIND_LOAD_FAILED, KIND_READY, KIND_TOKEN,
+};
 pub use session::{
     Poll, Session, SessionConfig, SessionError, STATE_CLOSED, STATE_FAILED, STATE_GENERATING,
     STATE_LOADING, STATE_READY,

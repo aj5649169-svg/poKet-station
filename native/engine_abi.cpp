@@ -370,7 +370,9 @@ int32_t ps_worker_start(const char * endpoint, const char * cache_dir, int32_t t
     const std::string endpoint_copy = endpoint;
     const std::string cache_copy = cache;
     const std::size_t device_count = devices.size();
-    std::thread([start_fn, endpoint_copy, cache_copy, devices, device_count, threads]() {
+    // mutable: the upstream entry point takes a non-const device array, and a
+    // by-value capture would otherwise hand it a const pointer from data().
+    std::thread([start_fn, endpoint_copy, cache_copy, devices, device_count, threads]() mutable {
         start_fn(endpoint_copy.c_str(), cache_copy.empty() ? nullptr : cache_copy.c_str(),
                  static_cast<std::size_t>(threads), device_count, devices.data());
     }).detach();

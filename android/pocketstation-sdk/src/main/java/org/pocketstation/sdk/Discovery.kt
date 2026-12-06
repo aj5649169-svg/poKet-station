@@ -5,6 +5,8 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
@@ -18,13 +20,16 @@ import java.util.concurrent.ConcurrentHashMap
 internal class DiscoveryManager(context: Context) : Closeable {
     private val nsd: NsdManager? = context.getSystemService(NsdManager::class.java)
     private val registrations = mutableListOf<NsdManager.RegistrationListener>()
+    private val discoveryLock = Mutex()
 
     private class Advertisement(
         private val manager: NsdManager?,
         private val listener: NsdManager.RegistrationListener,
+        private val onClose: () -> Unit,
     ) : Closeable {
         override fun close() {
             runCatching { manager?.unregisterService(listener) }
+            onClose()
         }
     }
 
@@ -47,54 +52,63 @@ internal class DiscoveryManager(context: Context) : Closeable {
         runCatching { manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener) }
             .onFailure { return null }
         synchronized(registrations) { registrations += listener }
-        return Advertisement(manager, listener)
+        return Advertisement(manager, listener) {
+            // Drop it from the close-all list as soon as this advertisement is
+            // gone, so repeated start/stop does not accumulate stale listeners.
+            synchronized(registrations) { registrations.remove(listener) }
+        }
     }
 
-    suspend fun discover(timeoutMs: Long): List<DiscoveredWorker> = withContext(Dispatchers.IO) {
-        val manager = nsd ?: return@withContext emptyList()
-        val found = ConcurrentHashMap<String, DiscoveredWorker>()
-        val listener = object : NsdManager.DiscoveryListener {
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
-            override fun onDiscoveryStarted(serviceType: String) = Unit
-            override fun onDiscoveryStopped(serviceType: String) = Unit
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
+    suspend fun discover(timeoutMs: Long): List<DiscoveredWorker> = discoveryLock.withLock {
+        discoverLocked(timeoutMs)
+    }
 
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                if (serviceInfo.serviceType != SERVICE_TYPE) return
-                runCatching {
-                    manager.resolveService(
-                        serviceInfo,
-                        object : NsdManager.ResolveListener {
-                            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+    private suspend fun discoverLocked(timeoutMs: Long): List<DiscoveredWorker> =
+        withContext(Dispatchers.IO) {
+            val manager = nsd ?: return@withContext emptyList()
+            val found = ConcurrentHashMap<String, DiscoveredWorker>()
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+                override fun onDiscoveryStarted(serviceType: String) = Unit
+                override fun onDiscoveryStopped(serviceType: String) = Unit
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
 
-                            override fun onServiceResolved(info: NsdServiceInfo) {
-                                val id = info.attributes["id"]?.let { String(it, Charsets.UTF_8) }
-                                    ?: return
-                                val host = info.host?.hostAddress ?: return
-                                if (info.port !in 1..65535) return
-                                found[id] = DiscoveredWorker(
-                                    workerId = id,
-                                    name = info.attributes["name"]
-                                        ?.let { String(it, Charsets.UTF_8) }
-                                        ?: info.serviceName.orEmpty(),
-                                    host = host,
-                                    port = info.port,
-                                    paired = false,
-                                )
-                            }
-                        },
-                    )
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (serviceInfo.serviceType != SERVICE_TYPE) return
+                    runCatching {
+                        manager.resolveService(
+                            serviceInfo,
+                            object : NsdManager.ResolveListener {
+                                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+
+                                override fun onServiceResolved(info: NsdServiceInfo) {
+                                    val id = info.attributes["id"]?.let { String(it, Charsets.UTF_8) }
+                                        ?: return
+                                    val host = info.host?.hostAddress ?: return
+                                    if (info.port !in 1..65535) return
+                                    found[id] = DiscoveredWorker(
+                                        workerId = id,
+                                        name = info.attributes["name"]
+                                            ?.let { String(it, Charsets.UTF_8) }
+                                            ?: info.serviceName.orEmpty(),
+                                        host = host,
+                                        port = info.port,
+                                        paired = false,
+                                    )
+                                }
+                            },
+                        )
+                    }
                 }
             }
+            runCatching {
+                manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            }.onFailure { return@withContext emptyList() }
+            delay(timeoutMs.coerceIn(250, 10_000))
+            runCatching { manager.stopServiceDiscovery(listener) }
+            found.values.toList()
         }
-        runCatching {
-            manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-        }.onFailure { return@withContext emptyList() }
-        delay(timeoutMs.coerceIn(250, 10_000))
-        runCatching { manager.stopServiceDiscovery(listener) }
-        found.values.toList()
-    }
 
     override fun close() {
         val copy = synchronized(registrations) {
