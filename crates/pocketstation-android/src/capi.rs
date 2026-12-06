@@ -509,7 +509,10 @@ pub unsafe extern "C" fn ps_android_worker_start(
 /// `output` must point to `output_len` writable bytes or be null with
 /// `output_len` equal to zero.
 #[no_mangle]
-pub unsafe extern "C" fn ps_android_worker_endpoint(output: *mut c_char, output_len: usize) -> usize {
+pub unsafe extern "C" fn ps_android_worker_endpoint(
+    output: *mut c_char,
+    output_len: usize,
+) -> usize {
     let endpoint = worker::endpoint();
     if write_text(output, output_len, &endpoint) == OK {
         endpoint.len()
