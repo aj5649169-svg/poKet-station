@@ -343,6 +343,12 @@ internal object Handshake {
             return reject(output, "expected a client hello")
         }
         val hello = parseClientHello(payload) ?: return reject(output, "malformed client hello")
+        // Refuse a pairing attempt before sending a server hello: the client
+        // must learn the window is closed at beginPairing, not after the user
+        // has compared a SAS.
+        if (hello.mode == Wire.MODE_PAIR && !allowPairing) {
+            return reject(output, "pairing is not open on this worker")
+        }
         val keyPair = Crypto.keyPair()
         val serverHello = buildServerHello(localId, localName, keyPair.public)
         Wire.writeFrame(output, Wire.TYPE_SERVER_HELLO, serverHello)
@@ -350,9 +356,6 @@ internal object Handshake {
         val shared = Crypto.sharedSecret(keyPair.private, hello.publicKey)
 
         if (hello.mode == Wire.MODE_PAIR) {
-            if (!allowPairing) {
-                return reject(output, "pairing is not open on this worker")
-            }
             return ServerOutcome.Pairing(
                 ServerPairing(
                     socket, input, output, shared, transcript,
