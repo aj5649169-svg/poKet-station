@@ -57,7 +57,7 @@ class ProtocolTest {
         assertEquals(512, event.info.context)
         assertTrue(event.info.reuseActive)
         assertEquals(2, event.info.placement.size)
-        assertEquals(8L, event.info.placement[1].layers)
+        assertEquals(8, event.info.placement[1].layers)
     }
 
     @Test

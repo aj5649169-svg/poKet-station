@@ -395,10 +395,12 @@ fn copy_direction(
                         thread::sleep(delay);
                     }
                 }
+                // Count the bytes before forwarding them: a peer that has
+                // already received the data must never observe a stale counter.
+                counter.fetch_add(read as u64, Ordering::Relaxed);
                 if writer.write_all(&buffer[..read]).is_err() {
                     break;
                 }
-                counter.fetch_add(read as u64, Ordering::Relaxed);
                 forwarded = forwarded.saturating_add(read as u64);
                 if let Some(rate) = profile.bandwidth_bytes_per_second.filter(|rate| *rate > 0) {
                     let expected = Duration::from_secs_f64(forwarded as f64 / rate as f64);

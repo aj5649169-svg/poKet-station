@@ -71,7 +71,7 @@ internal object Protocol {
             reuseActive = parts.getOrNull(4) == "1",
             loadMs = parts.getOrNull(5)?.toDoubleOrNull() ?: 0.0,
             placement = allocation.map { (label, bytes) ->
-                PlacementEntry(label, bytes, layerByName[label] ?: 0L)
+                PlacementEntry(label, bytes, (layerByName[label] ?: 0L).toInt())
             },
         )
     }
@@ -92,20 +92,22 @@ internal object Protocol {
     }
 
     fun parseModel(text: String): ModelInfo {
-        val fields = parseMap(text)
+        val fields = parseStringMap(text)
+        fun number(key: String): Long = fields[key]?.toLongOrNull() ?: 0L
         return ModelInfo(
-            fileBytes = fields["bytes"] ?: 0L,
-            weightBytes = fields["weight_bytes"] ?: 0L,
-            blockCount = (fields["blocks"] ?: 0L).toInt(),
-            contextLength = fields["ctx_train"] ?: 0L,
-            kvBytesPerLayer = fields["kv_per_layer"] ?: 0L,
+            fileBytes = number("bytes"),
+            weightBytes = number("weight_bytes"),
+            blockCount = number("blocks").toInt(),
+            contextLength = number("ctx_train"),
+            kvBytesPerLayer = number("kv_per_layer"),
             precision = fields["precision"].orEmpty(),
             architecture = fields["arch"].orEmpty(),
         )
     }
 
     fun parsePlan(text: String): PlanInfo {
-        val fields = parseMap(text)
+        val fields = parseStringMap(text)
+        fun number(key: String): Long = fields[key]?.toLongOrNull() ?: 0L
         val split = fields["split"].orEmpty()
             .split(',')
             .filter { it.isNotEmpty() }
@@ -115,9 +117,9 @@ internal object Protocol {
             .filter { it.isNotEmpty() }
         return PlanInfo(
             split = split,
-            requiredBytes = fields["required"] ?: 0L,
-            usableBytes = fields["usable"] ?: 0L,
-            controllerAvailableBytes = fields["controller_available"] ?: 0L,
+            requiredBytes = number("required"),
+            usableBytes = number("usable"),
+            controllerAvailableBytes = number("controller_available"),
             nodes = nodes,
         )
     }

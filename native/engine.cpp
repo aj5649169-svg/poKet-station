@@ -526,18 +526,17 @@ bool Engine::generate(const char * prompt_data, std::size_t prompt_len, int32_t 
         // unusual vocabulary can declare a piece far longer than a stack
         // buffer. Ask upstream for the exact size instead of truncating or
         // failing at 256 bytes.
-        const int required = llama_token_to_piece(vocab_, token, nullptr, 0, 0, true);
-        if (required < 0) {
-            load_error_ = "failed to convert token";
-            std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
-            exit_code = EXIT_EVAL;
-            return false;
+        // Upstream reports a too-small buffer as the negated required size.
+        // Mirror the upstream cache builder: try a stack-sized string, grow to
+        // the reported size, then convert once more.
+        std::string piece(256, '\0');
+        int32_t length = llama_token_to_piece(
+            vocab_, token, piece.data(), static_cast<int32_t>(piece.size()), 0, true);
+        if (length < 0) {
+            piece.resize(static_cast<std::size_t>(-static_cast<int64_t>(length)));
+            length = llama_token_to_piece(
+                vocab_, token, piece.data(), static_cast<int32_t>(piece.size()), 0, true);
         }
-        std::string piece(static_cast<std::size_t>(required), '\0');
-        const int length = required == 0
-                               ? 0
-                               : llama_token_to_piece(vocab_, token, piece.data(), required, 0,
-                                                      true);
         if (length < 0) {
             load_error_ = "failed to convert token";
             std::fprintf(stderr, "pocketstation: %s\n", load_error_.c_str());
