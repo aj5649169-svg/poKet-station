@@ -7,6 +7,9 @@ Last updated: 2026-12-06. This file is the persistent checkpoint.
 - Branch: `feat/android-sdk-v0.2.0` (Android integration SDK, base
   `feat/v0.1.0-distributed-core` at `08a0d78`). Code and audit are complete;
   CI is delegated to GitHub Actions and is recorded below once green.
+- Phase IV Android SDK code head: `054caa6abe342bc130d2b0a9a59860d797372fa4`
+  (load-failure publication fix) on `feat/android-sdk-v0.2.0`; CI run
+  [#35](https://github.com/aj5649169-svg/poKet-station/actions/runs/47690157542).
 - Prior branch: `feat/v0.1.0-distributed-core`
 - Base: `b75129abc8dca97999e39469257dbf752256e330` (remote `main`, initial commit)
 - Phase I green commit: `7a89ae20fad5df823be8c8511dce1651d6faa57b`
@@ -73,8 +76,8 @@ Last updated: 2026-12-06. This file is the persistent checkpoint.
 | P3 CI green on implementation SHA | PASS on Phase II `b0dcdfc` | Run #6, Rust + Android + real-host jobs all green; run #5 also green on `bfe4ec5`. |
 | P4 physical multi-phone + F16 capacity | NOT RUN | No phones; no result claimed |
 | P5 Android SDK source + security/lifecycle audit | SOURCE COMPLETE | AAR module, JNI bridge, Rust control plane, encrypted transport, pairing, discovery, foreground service and docs; findings fixed below |
-| P5 Android AAR build + Kotlin JVM tests | CI-DELEGATED (PENDING) | `android-sdk` job runs `scripts/build-android-sdk.sh`; no local JDK/Gradle/NDK by instruction |
-| P5 host engine C ABI regression | CI-DELEGATED (PENDING) | `scripts/test-engine-abi.sh` in the `backend` job |
+| P5 Android AAR build + Kotlin JVM tests | PASS (CI) | Run #35 `android-sdk` job on `054caa6`: `pocketstation-sdk-0.2.0.aar`, 3,516,451 bytes, SHA-256 `86c739554e7929c86384d4dbee8ab266f5f6f2d9a11cbe38be51d62f5f39980f` (downloaded artifact, recomputed locally; matches the CI-written `.sha256`); Gradle `testDebugUnitTest` and `assembleRelease` passed, every LOAD segment 0x4000-aligned, JNI symbol `nativeSessionCreate` present. The earlier `4a5b9fc` build (`3,515,859` bytes, `8fc4349b...`) verified the same packaging but failed the Rust job on the session race fixed in `054caa6`. |
+| P5 host engine C ABI regression | PASS (CI) | `Engine C ABI regression (host)` step in the `backend` job, run #35 |
 | P5 emulator instrumentation | NOT RUN | arm64-v8a-only library; no arm64 emulator available |
 | P5 physical-device SDK run | NOT RUN | No phones; no runtime claim |
 | P5 LittleBit Chat integration | NOT RUN | Explicitly deferred to a later task |
@@ -415,8 +418,12 @@ Audit findings fixed during this phase:
 - `ps_worker_start` validated the cache root with `fopen`, which can succeed on
   a directory. Replaced with `stat()` + `S_ISDIR`.
 - A 256-byte stack buffer silently failed generation for a GGUF token longer
-  than 256 bytes. Replaced with the upstream two-phase `llama_token_to_piece`
-  length query.
+  than 256 bytes. The first correction used a two-phase `llama_token_to_piece`
+  length query, which is wrong for the pinned revision: the function returns a
+  negated required size when the buffer is too small, including a zero-length
+  probe (upstream `src/llama-vocab.cpp`, `token_to_piece_for_cache`). Replaced
+  with a grow-and-retry loop; CI F16/F32 2/3-worker output is byte-identical to
+  the single-device baseline.
 - The JNI UTF-8 decoder accepted malformed continuation bytes and decoded them
   as different code points, and a 4-byte sequence above U+10FFFF produced a
   truncated code unit. It now replaces every invalid sequence with U+FFFD.
@@ -435,11 +442,19 @@ Audit findings fixed during this phase:
   destroyed handle forever. The flow now emits `Failed(-1, ...)` and stops.
 - The foreground wake lock used a single one-hour timeout that expired silently;
   it is now renewed in 30-minute slices while the service is alive.
+- The load-failure path published `LOAD_FAILED` before marking the session
+  closed, so a caller that reacted to the event could pass the closed check and
+  get `NotReady` from `generate()` instead of `Closed`. CI caught it in
+  `load_failure_is_reported_and_closes_the_queue`. The failure event, the
+  `FAILED` state and the closed flag are now published in one step, and
+  `generate()` treats `FAILED` as closed.
 
-Verification state: source-level audit only in this workspace. Rust, Kotlin,
-Gradle, JDK, CMake and the NDK are intentionally absent, so compilation and the
-JVM/host tests are delegated to CI (see the gate table). Emulator and physical
-device runtime are NOT RUN.
+Verification state: CI run #35 on `054caa6` passed all four jobs (Rust
+format/Clippy/tests/release, real-host F16/F32 2-3 worker inference with the
+engine C ABI regression, Android ARM64 cross-build, and the Android SDK AAR with
+Kotlin JVM tests). No Rust, Kotlin, Gradle, JDK, CMake or NDK execution happens
+in this workspace. Emulator and physical-device runtime are NOT RUN, and the
+only AAR evidence is the CI build plus the downloaded artifact hash.
 
 ## Known limitations
 
